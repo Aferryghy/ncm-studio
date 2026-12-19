@@ -1,6 +1,28 @@
 # Windows 便携版构建、Authenticode 签名与发布验证
 
-> **历史构建说明**：本文记录的是已发布 **v1.0.0** 的冻结、签名和验收结果。该构建仍保留源文件、使用 `歌手/专辑/标题` 目录、默认保留署名并把原歌词/封面写入备份目录。后续维护已修改源码默认行为（校验后清理源、歌词去噪、`语种/歌手/歌曲` 归档），但**尚未重新构建、签名或上传新的便携包**；如需当前功能请从源码运行，或按本文流程自行重新打包。
+## 0. 当前便携版：v1.1.0
+
+2026-12-19 已按第 4 节同一构建流程重新打包、签名并验证 **NCM Studio 1.1.0**。当前发行包包含默认清理已验证源文件、本地/在线歌词去噪、`语种/歌手/歌曲.ext` 归档三项改版；v1.0.0 保留为历史发行，不再是最新行为。
+
+| 当前产物 | 数值 |
+|---|---|
+| `release/NCMStudio-1.1.0-win64-signed.zip` | **156,286,338 字节**；SHA-256 `8ac391960a353967d6012597728f9518c4ceac76be2acd38623e1e68d6d3d412` |
+| `release/NCMStudio-1.1.0-win64-signed/NCMStudio.exe` | 已签名窗口版，**78,483,336 字节**；SHA-256 `0b1c0856fb78a33707b14b57085cc2edc4b63ea2b0b6b4981035cb7b39d60c84` |
+| `release/NCMStudio-1.1.0-win64-signed/NCMStudioCLI.exe` | 已签名命令行版，**78,497,256 字节**；SHA-256 `ffe07fb8d325b8da1f7a23851d349fdd7a886583bef7e6f2949c1b1ffe901031` |
+| `artifacts/release/frozen_release_verification.json` | 从最终 v1.1.0 ZIP 重新解压后的自动验证证据，`passed=true`，含真实联网检查 |
+| `artifacts/release/gui_smoke.json` | v1.1.0 已签名窗口版启动、响应、关闭冒烟证据 |
+
+本次冻结与验收结果（证据时间 2026-12-19T15:03:55Z）：
+
+- **构建与签名**：源码测试先跑全量 **51 passed**；PyInstaller 6.22.3 生成两个 exe 后，`scripts/sign_release.ps1` 对两者均输出 `Successfully signed`。冻结 CLI 版本为 `NCM Studio 1.1.0`；两个 exe 均为 `Authenticode`、带 DigiCert RFC 3161 时间戳、签名者指纹仍是 `F32A3A27686C5C5F5A6E0A171CCD27E328823D5F`。本地自签根仍为 `UnknownError`，并非公共受信证书。
+- **最终 ZIP**：32 个清单文件全部 SHA-256 匹配，无漏列/多列；两个 exe 签名检查通过。`scripts/verify_portable.py` 默认检查 v1.1.0 包，并在清空 Python/Qt/FFmpeg 环境、PATH 仅有 `C:\Windows\System32;C:\Windows` 时运行解出的冻结程序。
+- **离线规范批量**：12 项中完成 7（4 原生 FLAC 标无损、3 MP3 有损）、跳过 1、故意损坏失败 4。完成项均已删除源 `.ncm` 与本次采用的原歌词，`source_removed=true`/`source_preserved=false`；跳过与失败项保留且哈希不变。精确输出为 `语种/歌手/歌曲.ext`（无专辑目录），无 `.ncm_studio` 备份、无 `.tmp/.part`，报告无 Cookie。内嵌本地歌词被清洗并嵌入 FLAC，清洗统计 `credit_lines_removed=1`、`body_lines=3`，侧车无 `&nbsp;`、署名或网址。
+- **显式有损转码**：MP3→FLAC 仍明确标有损、PCM 不变校验通过；成功发布后源 NCM 删除、无备份。
+- **真实上游样本**：原生 FLAC 真无损验证通过（音频帧区、STREAMINFO、PCM 全相等），标题 `贝贝`、艺人 `李荣浩`、640×640 封面嵌入；原 NCM 哈希先核对一致，输出为 `中文/李荣浩/贝贝.flac`，随后源删除，无备份目录。
+- **冻结版真实联网**：synthetic 探针 `songId=536622304` 获取官方 JPEG 1400×1400 封面并嵌入；`online_exact`/`netease` 歌词正文 42 行、46 个时间标签、可选嵌入 FLAC；默认清洗移除 4 行署名，主歌词/翻译/音译侧车均无网址、无原文备份，源探针已删除。此步依赖公共接口，`--skip-online` 已单独跑出 `offline_checks_passed=true`。
+- **已签名 GUI 实机冒烟**：`dist/NCMStudio.exe`（与发行目录同一 SHA-256）真实窗口标题 `NCM 曲库工坊 · NCM Studio - NCM 曲库工坊` 约 **3.67 秒**出现、`Responding=true`、工作集约 **155 MB**；优雅关闭后子进程退出，无残留。逐按钮拖拽/取消/恢复等由 51 项源码测试覆盖，不冒充对冻结窗口做了逐按钮人工验收。
+
+> **历史构建说明**：下文第 1–6 节记录的是 **v1.0.0** 的冻结、签名和验收结果。该历史构建仍保留源文件、使用 `歌手/专辑/标题` 目录、默认保留署名并把原歌词/封面写入备份目录；对应旧证据保存在 `artifacts/release/v1.0.0/`。这些旧数值不应与上面的 v1.1.0 交付物混淆。
 
 ## 1. 交付物
 
@@ -11,8 +33,8 @@
 | `dist/NCMStudio.exe`、`dist/NCMStudioCLI.exe` | 构建输出：窗口版、控制台/命令行版，二者均有 Authenticode 签名 |
 | `release/NCMStudio-1.0.0-win64-signed/NCMStudio.exe` | 已签名窗口版，最终 78,471,568 字节，SHA-256 `b9f21321bbf5fb7616898af441a68943720f02ea2e542994b364bc8a40377d1c` |
 | `release/NCMStudio-1.0.0-win64-signed/NCMStudioCLI.exe` | 已签名命令行版，最终 78,483,904 字节，SHA-256 `cb7131db0358e41c54a8908372f8a3d6b52cbee09a40ef75b122e66eac829010` |
-| `artifacts/release/frozen_release_verification.json` | 从最终 ZIP 重新解压后的自动验证证据 |
-| `artifacts/release/gui_smoke.json` | 已签名窗口版启动/响应/关闭实机冒烟证据 |
+| `artifacts/release/v1.0.0/frozen_release_verification.json` | v1.0.0 从最终 ZIP 重新解压后的自动验证证据（历史存档） |
+| `artifacts/release/v1.0.0/gui_smoke.json` | v1.0.0 已签名窗口版启动/响应/关闭实机冒烟证据（历史存档） |
 
 ZIP 还包含 `README-PORTABLE.md`、MIT `LICENSE`、`THIRD_PARTY_NOTICES.md`、第三方许可证全文、FFmpeg 构建信息、公钥证书 `cert/NCMStudio-CodeSigning.cer` 与 `SHA256SUMS.txt`（32 个文件，清单不列自身）。**只分发 ZIP 或整个目录，不要只拿走裸 exe 而遗漏许可与证书。**
 
@@ -80,7 +102,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_windows_exe.ps1
 
 ## 5. 最终解压版验收实况
 
-自动证据见 `artifacts/release/frozen_release_verification.json`（`passed=true`，UTC 2026-12-19T12:06:23，包哈希与上表一致）。`scripts/verify_portable.py` 将 ZIP 解到全新临时目录，`PATH` 仅 `C:\Windows\System32;C:\Windows`，去掉 Python/Qt/NCM_STUDIO_* 环境变量，直接执行解出的已签名 exe；结束后删除临时目录。结果：
+自动证据见 `artifacts/release/v1.0.0/frozen_release_verification.json`（`passed=true`，UTC 2026-12-19T12:06:23，包哈希与上表一致）。当时 `scripts/verify_portable.py` 将 ZIP 解到全新临时目录，`PATH` 仅 `C:\Windows\System32;C:\Windows`，去掉 Python/Qt/NCM_STUDIO_* 环境变量，直接执行解出的已签名 exe；结束后删除临时目录。结果：
 
 | 检查 | 实测 |
 |---|---|
@@ -91,13 +113,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_windows_exe.ps1
 | 显式有损转码 | 使用 `--mp3-policy transcode-flac`；检测为 MP3、输出 FLAC 容器、`delivered_lossless=false`、`lossless_source=false`、标签含“非无损来源”；后续元数据编辑 PCM 不变校验通过 |
 | 真实上游样本 | 原始 SHA-256 保持；输出 `贝贝.flac` 无损，标题/艺人来自可信元数据，640×640 JPEG 原封面嵌入与备份，音频帧区字节、STREAMINFO、PCM 全相等 |
 | 冻结版在线链路 | 包内 requests/certifi 真实访问：synthetic 1.4s FLAC（真实 NCM 容器，songId 536622304）得到官方详情封面 JPEG 1400×1400 并嵌入，精确歌词 `online_exact`/`netease`，正文 42 行、保留 46 个时间标签、可选嵌入 FLAC；主歌词/翻译/音译与原文备份写出。此步骤依赖公共接口，`--skip-online` 可做纯离线复验；本次真实成功 |
-| 已签名 GUI 实机冒烟 | `artifacts/release/gui_smoke.json`：窗口标题 `NCM 曲库工坊 · NCM Studio - NCM 曲库工坊` 出现，`Responding=true`，启动至窗口可见约 5.06 秒、工作集 150 MB；正常关闭请求后进程完全退出。没有残留 NCMStudio 进程 |
+| 已签名 GUI 实机冒烟 | `artifacts/release/v1.0.0/gui_smoke.json`：窗口标题 `NCM 曲库工坊 · NCM Studio - NCM 曲库工坊` 出现，`Responding=true`，启动至窗口可见约 5.06 秒、工作集 150 MB；正常关闭请求后进程完全退出。没有残留 NCMStudio 进程 |
 
 **桌面自动化边界**：尝试使用桌面控制桥启动时，应用访问同意请求超时，未获批；因此按工具约束未用其注入点击键盘。已签名 GUI 通过独立的原生进程启动/窗口状态/关闭方式实测，交互式拖拽、取消、恢复、重试与重试失败项的详细行为由源码 PySide6 集成测试（4 个 QThread 真实 Engine 场景，全套 36 项通过）覆盖，不声称对冻结窗口做了逐按钮人工验收。原生启动实测验证了冻结 Qt 插件、字体与事件循环。 
 
 ## 6. 发布限制与安全注意
 
-- 仅 Windows 10/11 x64 测试；未做 ARM64、x86、macOS/Linux 打包，未做 MSI/签名安装器，也未做真正的对外发布、上传更新源或自动升级。Onefile 可能受终端安全产品启发式扫描；本机没有修改 Defender/组策略，签名也不保证所有杀毒软件零误报。
+- 仅 Windows 10/11 x64 测试；未做 ARM64、x86、macOS/Linux 打包，未做 MSI/签名安装器；发行方式是静态 GitHub Release 附件，没有自动更新源或自动升级。Onefile 可能受终端安全产品启发式扫描；本机没有修改 Defender/组策略，签名也不保证所有杀毒软件零误报。
 - 自签名不是公共可信发布者；除非用户明确设置信任，其他环境可能提示。不得在说明中把 `UnknownError` 隐去或称“已受信任”。
 - 在线功能、歌词/封面版权与公共接口可用性不是离线可保证的；证据只记录本次返回的结构化元数据，不打包真实歌曲音频或歌词正文。样本/探针为合成音频，真实上游样本来自 MIT 仓库测试资产，详见 `docs/TESTING_AND_ACCEPTANCE.md`。
 - 运行时包含 GPLv3 FFmpeg 与 LGPL/GPL 许可的 Qt、mutagen 等；本项目代码为 MIT。若公开再分发该便携包，请履行第三方相应义务并保留发行目录的 `licenses/`、`THIRD_PARTY_NOTICES.md`。替换 FFmpeg 可用 `NCM_STUDIO_FFMPEG`/`--ffmpeg`；这是支持功能，不是破除其他软件保护。

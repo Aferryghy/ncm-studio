@@ -25,6 +25,17 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 KNOWN_UPSTREAM_SHA256 = "a1586bbbbad95019eee566411de58a57c3a3bd7c86d97f2c3c82427efce8964b"
+EXPECTED_VERSION = "1.1.0"
+EXPECTED_OFFLINE_OUTPUTS = {
+    "中文/原唱甲_原唱乙/原始内嵌标题.mp3",
+    "中文/同名歌手/同名歌.flac",
+    "中文/有损测试歌手/有损源·仅显式转码.mp3",
+    "中文/未知艺人/完全无元数据.flac",
+    "中文/未知艺人/无题.mp3",
+    "中文/歌手甲、歌手乙、歌手丙/星海测试曲.flac",
+    "中文/歌手甲、歌手乙、歌手丙/星海测试曲.lrc",
+    "中文/歌手甲、歌手乙、歌手丙/深空·24bit.flac",
+}
 
 
 def sha256(path: Path) -> str:
@@ -115,7 +126,7 @@ def make_online_probe(destination: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--package", type=Path, default=ROOT / "release" / "NCMStudio-1.0.0-win64-signed.zip")
+    parser.add_argument("--package", type=Path, default=ROOT / "release" / "NCMStudio-1.1.0-win64-signed.zip")
     parser.add_argument("--samples", type=Path, default=ROOT / "samples")
     parser.add_argument("--evidence-dir", type=Path, default=ROOT / "artifacts" / "release")
     parser.add_argument("--skip-online", action="store_true")
@@ -173,7 +184,7 @@ def main() -> int:
 
         print("Running packaged CLI with stripped PATH...", flush=True)
         version = run_cli(cli, ["--version"], work, env, timeout=90)
-        checks["packaged_version"] = {"passed": version.returncode == 0 and "NCM Studio 1.0.0" in version.stdout, "stdout": version.stdout.strip()[:100], "path": env["PATH"]}
+        checks["packaged_version"] = {"passed": version.returncode == 0 and f"NCM Studio {EXPECTED_VERSION}" in version.stdout, "stdout": version.stdout.strip()[:100], "path": env["PATH"]}
 
         print("Scenario: offline batch on the spec-compliant samples...", flush=True)
         real_copy = work / "inputs-real"
@@ -181,11 +192,12 @@ def main() -> int:
         before = {p.relative_to(real_copy).as_posix(): sha256(p) for p in real_copy.rglob("*.ncm")}
         out_batch = work / "offline-out"
         data_batch = work / "offline-data"
-        proc = run_cli(cli, ["convert", str(real_copy), "-o", str(out_batch), "--data-dir", str(data_batch), "--no-cover-online", "--no-lyrics-online", "--no-lrclib", "--device-compat-cover", "--embed-lyrics", "--strip-credits", "--workers", "2", "--json"], work, env)
+        proc = run_cli(cli, ["convert", str(real_copy), "-o", str(out_batch), "--data-dir", str(data_batch), "--no-cover-online", "--no-lyrics-online", "--no-lrclib", "--device-compat-cover", "--embed-lyrics", "--workers", "2", "--json"], work, env)
         summary = parse_summary(proc)
         report_path, report = report_of(summary)
         after = {p.relative_to(real_copy).as_posix(): sha256(p) for p in real_copy.rglob("*.ncm")}
-        results = [it["result"] for it in report["items"] if it["status"] == "completed"]
+        completed_items = [it for it in report["items"] if it["status"] == "completed"]
+        results = [it["result"] for it in completed_items]
         s = summary["summary"]
         count_ok = (proc.returncode == 1 and summary["status"] == "completed_with_issues" and s["total"] == 12 and s["completed"] == 7 and s["skipped"] == 1 and s["failed"] == 4)
         flags = {"lossless_true": 0, "lossless_false": 0}
@@ -195,15 +207,48 @@ def main() -> int:
         temp_leftovers = [p.name for p in out_batch.rglob("*") if p.is_file() and p.suffix in (".tmp", ".part")]
         report_text = report_path.read_text(encoding="utf-8")
         failed_codes = sorted(it["error"]["code"] if isinstance(it.get("error"), dict) else str(it.get("error")) for it in report["items"] if it["status"] == "failed")
+        retained_expected = sorted(
+            Path(it["source_path"]).resolve().relative_to(real_copy.resolve()).as_posix()
+            for it in report["items"] if it["status"] != "completed"
+        )
+        retained_actual = sorted(after)
+        retained_unchanged = retained_actual == retained_expected and all(after[k] == before[k] for k in after)
+        completed_sources_removed = all(not Path(it["source_path"]).exists() for it in completed_items)
+        cleanup_flags_ok = all(r.get("source_removed") is True and r.get("source_preserved") is False and r["output"].get("source_removed") is True for r in results)
+        backup_files = [p.relative_to(out_batch).as_posix() for p in out_batch.rglob("*") if p.is_file() and ".ncm_studio" in p.parts]
+        backup_maps_empty = all(
+            not r["output"].get("backup_paths") and not r["output"].get("cover_backup_paths") and not r["lyrics"].get("backup_paths")
+            for r in results
+        )
+        local_lrc_removed = not any(real_copy.rglob("*.lrc"))
+        lrc_path = out_batch / "中文" / "歌手甲、歌手乙、歌手丙" / "星海测试曲.lrc"
+        lrc_text = lrc_path.read_text(encoding="utf-8-sig") if lrc_path.is_file() else ""
+        local_item = next(r for r in results if Path(r["source_path"]).name.startswith("星海测试曲（多歌手·本地歌词）"))
+        local_lyrics = local_item["lyrics"]
+        local_lyrics_cleaned = bool(
+            local_lyrics.get("provider") == "local"
+            and local_lyrics.get("source") in ("local", "sidecar_lrc")
+            and local_lyrics.get("embedded_in_flac") is True
+            and "示例作者" not in lrc_text
+            and "&nbsp;" not in lrc_text.casefold()
+            and not any(token in lrc_text.casefold() for token in ("http://", "https://", "www."))
+            and local_lyrics["cleaned"]["stats"].get("credit_lines_removed", 0) >= 1
+            and local_lyrics["cleaned"]["stats"].get("body_lines") == 3
+        )
+        normalized_outputs = set(outputs) == EXPECTED_OFFLINE_OUTPUTS
         checks["offline_batch"] = {
-            "passed": bool(count_ok and flags == {"lossless_true": 4, "lossless_false": 3} and before == after and not temp_leftovers and len(outputs) == 8),
+            "passed": bool(count_ok and report["settings"].get("app_version") == EXPECTED_VERSION and flags == {"lossless_true": 4, "lossless_false": 3} and normalized_outputs and not temp_leftovers and cleanup_flags_ok and completed_sources_removed and retained_unchanged and local_lrc_removed and local_lyrics_cleaned and not backup_files and backup_maps_empty),
             "exit_code": proc.returncode, "job_status": summary["status"], "counts": {k: s[k] for k in ("total", "completed", "skipped", "failed")},
-            "delivered_lossless_flags": flags, "failed_error_codes": failed_codes, "source_ncm_unchanged": before == after,
+            "app_version": report["settings"].get("app_version"), "delivered_lossless_flags": flags, "failed_error_codes": failed_codes,
+            "source_cleanup": {"completed_removed": completed_sources_removed, "retained_for_noncompleted": retained_unchanged, "remaining_ncm": retained_actual, "local_lrc_removed": local_lrc_removed, "cleanup_flags_ok": cleanup_flags_ok},
+            "normalized_layout": normalized_outputs,
+            "local_lyrics_cleaned_and_embedded": local_lyrics_cleaned,
+            "local_lyrics_stats": local_lyrics.get("cleaned", {}).get("stats"),
             "temporary_files_in_output": temp_leftovers, "output_files": outputs,
             "cookie_absent_from_report_settings": '"cookie"' not in report_text.lower(),
-            "all_completed_stages_done": all(st.get("stage_status") == "done" for it in report["items"] if it["status"] == "completed" for st in it.get("stages", [])) and all(len(it.get("stages", [])) == 6 for it in report["items"] if it["status"] == "completed"),
+            "all_completed_stages_done": all(st.get("stage_status") == "done" for it in completed_items for st in it.get("stages", [])) and all(len(it.get("stages", [])) == 6 for it in completed_items),
             "native_flac_verifications_ok": all(r["audio"].get("metadata_edit_verification", {}).get("ok", True) for r in results if r["audio"]["detected_format"] == "flac" and r["audio"].get("metadata_edit_verification")),
-            "backup_files_present": sum(1 for p in out_batch.rglob("*") if p.is_file() and ".ncm_studio" in p.parts),
+            "backup_files_present": len(backup_files), "backup_maps_empty": backup_maps_empty,
         }
 
         print("Scenario: explicit MP3 transcode selected by flag...", flush=True)
@@ -213,9 +258,11 @@ def main() -> int:
         summary = parse_summary(proc)
         _, report = report_of(summary)
         r = report["items"][0]["result"]
+        trans_backups = list((work / "trans-out").rglob(".ncm_studio"))
         checks["lossy_transcode"] = {
-            "passed": bool(proc.returncode == 0 and r["audio"]["detected_format"] == "mp3" and r["audio"]["transcoded"] is True and r["delivered"]["format"] == "flac" and r["delivered"]["delivered_lossless"] is False and r["delivered"]["lossless_source"] is False and "非无损来源" in r["delivered"]["losslessness_label"] and r["audio"].get("metadata_edit_verification", {}).get("ok") is True),
+            "passed": bool(proc.returncode == 0 and r["audio"]["detected_format"] == "mp3" and r["audio"]["transcoded"] is True and r["delivered"]["format"] == "flac" and r["delivered"]["delivered_lossless"] is False and r["delivered"]["lossless_source"] is False and "非无损来源" in r["delivered"]["losslessness_label"] and r["audio"].get("metadata_edit_verification", {}).get("ok") is True and r.get("source_removed") is True and r.get("source_preserved") is False and not trans_input.exists() and not trans_backups),
             "exit_code": proc.returncode, "detected_format": r["audio"]["detected_format"], "delivered_format": r["delivered"]["format"], "delivered_lossless": r["delivered"]["delivered_lossless"], "label": r["delivered"]["losslessness_label"],
+            "source_removed": r.get("source_removed"), "source_preserved": r.get("source_preserved"), "source_exists_after": trans_input.exists(), "backup_dirs_present": len(trans_backups),
         }
 
         print("Scenario: authentic upstream sample...", flush=True)
@@ -229,9 +276,15 @@ def main() -> int:
         merged = r["metadata"]["merged"]
         v = r["audio"].get("metadata_edit_verification", {})
         cover = r["cover"]
+        up_rel = r["delivered"]["path"]
+        try:
+            up_rel = Path(up_rel).resolve().relative_to((work / "up-out").resolve()).as_posix()
+        except (ValueError, OSError):
+            pass
+        up_backups = list((work / "up-out").rglob(".ncm_studio"))
         checks["authentic_upstream"] = {
-            "passed": bool(proc.returncode == 0 and r["delivered"]["delivered_lossless"] is True and r["source_preserved"] is True and upstream_before == KNOWN_UPSTREAM_SHA256 == sha256(up_input) and r["delivered"]["path"].endswith("贝贝.flac") and merged["title"] == "贝贝" and "李荣浩" in merged["artists"] and cover.get("embedded_in_output") is True and cover.get("selected", {}).get("width") == 640 and v.get("ok") is True and v.get("audio_region_equal") is True and v.get("streaminfo_equal") is True and v.get("pcm_equal") is True),
-            "exit_code": proc.returncode, "delivered_format": r["delivered"]["format"], "lossless": r["delivered"]["delivered_lossless"], "title": merged["title"], "artists": merged["artists"], "cover_width": cover.get("selected", {}).get("width"), "verification": {k: v.get(k) for k in ("ok", "audio_region_equal", "streaminfo_equal", "pcm_equal", "strict_decode_ok")}, "source_sha256_unchanged": upstream_before == sha256(up_input),
+            "passed": bool(proc.returncode == 0 and r["delivered"]["delivered_lossless"] is True and r.get("source_removed") is True and r.get("source_preserved") is False and upstream_before == KNOWN_UPSTREAM_SHA256 == r.get("source_sha256_before") and not up_input.exists() and up_rel == "中文/李荣浩/贝贝.flac" and merged["title"] == "贝贝" and "李荣浩" in merged["artists"] and cover.get("embedded_in_output") is True and cover.get("selected", {}).get("width") == 640 and v.get("ok") is True and v.get("audio_region_equal") is True and v.get("streaminfo_equal") is True and v.get("pcm_equal") is True and not r["output"].get("backup_paths") and not r["output"].get("cover_backup_paths") and not up_backups),
+            "exit_code": proc.returncode, "delivered_format": r["delivered"]["format"], "delivered_path": up_rel, "lossless": r["delivered"]["delivered_lossless"], "title": merged["title"], "artists": merged["artists"], "cover_width": cover.get("selected", {}).get("width"), "verification": {k: v.get(k) for k in ("ok", "audio_region_equal", "streaminfo_equal", "pcm_equal", "strict_decode_ok")}, "source_sha256_before": r.get("source_sha256_before"), "source_removed": r.get("source_removed"), "source_preserved": r.get("source_preserved"), "source_exists_after": up_input.exists(), "backup_dirs_present": len(up_backups),
         }
 
         if args.skip_online:
@@ -247,10 +300,16 @@ def main() -> int:
                 r = report["items"][0]["result"]
                 lyric = r["lyrics"]
                 cover = r["cover"]
-                sidecars = sorted(p.name for p in (work / "online-out").rglob("*.lrc"))
+                sidecar_paths = sorted((work / "online-out").rglob("*.lrc"))
+                sidecars = sorted(p.name for p in sidecar_paths)
+                sidecar_text = "\n".join(p.read_text(encoding="utf-8-sig") for p in sidecar_paths).casefold()
+                stats = lyric["cleaned"]["stats"]
+                no_urls_in_sidecars = not any(token in sidecar_text for token in ("http://", "https://", "www.", "orpheus://"))
+                online_cleaned = bool(stats.get("strip_credits") is True and no_urls_in_sidecars and (stats.get("credit_lines_removed", 0) > 0 or stats.get("urls_removed", 0) > 0 or stats.get("promo_lines", 0) > 0))
+                online_backups = list((work / "online-out").rglob(".ncm_studio"))
                 checks["packaged_online_api"] = {
-                    "passed": bool(proc.returncode == 0 and r["delivered"]["delivered_lossless"] is True and cover["status"] == "downloaded" and cover.get("embedded_in_output") is True and lyric["state"] == "online_exact" and lyric["provider"] == "netease" and lyric["usable"] is True and lyric.get("embedded_in_flac") is True and any(name.endswith(".translation.lrc") for name in sidecars)),
-                    "exit_code": proc.returncode, "job_status": summary["status"], "fixture": "synthetic 1.4s FLAC in real NCM container; metadata songId=536622304", "delivered_lossless": r["delivered"]["delivered_lossless"], "cover": {"status": cover["status"], "source": cover["source"], "embedded": cover.get("embedded_in_output"), "format": cover.get("selected", {}).get("format"), "width": cover.get("selected", {}).get("width")}, "lyrics": {"state": lyric["state"], "source": lyric["source"], "provider": lyric["provider"], "usable": lyric["usable"], "body_lines": lyric["cleaned"]["stats"].get("body_lines"), "valid_timestamps": lyric["cleaned"]["stats"].get("valid_timestamps"), "embedded_in_flac": lyric.get("embedded_in_flac"), "sidecars": sidecars},
+                    "passed": bool(proc.returncode == 0 and r["delivered"]["delivered_lossless"] is True and r.get("source_removed") is True and r.get("source_preserved") is False and not probe.exists() and cover["status"] == "downloaded" and cover.get("embedded_in_output") is True and lyric["state"] == "online_exact" and lyric["provider"] == "netease" and lyric["usable"] is True and lyric.get("embedded_in_flac") is True and any(name.endswith(".translation.lrc") for name in sidecars) and online_cleaned and not online_backups and not r["output"].get("backup_paths") and not r["lyrics"].get("backup_paths")),
+                    "exit_code": proc.returncode, "job_status": summary["status"], "fixture": "synthetic 1.4s FLAC in real NCM container; metadata songId=536622304", "delivered_lossless": r["delivered"]["delivered_lossless"], "cover": {"status": cover["status"], "source": cover["source"], "embedded": cover.get("embedded_in_output"), "format": cover.get("selected", {}).get("format"), "width": cover.get("selected", {}).get("width")}, "lyrics": {"state": lyric["state"], "source": lyric["source"], "provider": lyric["provider"], "usable": lyric["usable"], "body_lines": stats.get("body_lines"), "valid_timestamps": stats.get("valid_timestamps"), "embedded_in_flac": lyric.get("embedded_in_flac"), "sidecars": sidecars, "cleaned_stats": {k: stats.get(k) for k in ("strip_credits", "credit_lines_removed", "urls_removed", "promo_lines", "duplicate_lines_removed")}, "no_urls_in_sidecars": no_urls_in_sidecars, "cleaned": online_cleaned}, "source_removed": r.get("source_removed"), "source_preserved": r.get("source_preserved"), "source_exists_after": probe.exists(), "backup_dirs_present": len(online_backups),
                 }
             except Exception as exc:
                 checks["packaged_online_api"] = {"passed": False, "network_optional": True, "error_type": type(exc).__name__, "message": str(exc)[:400]}

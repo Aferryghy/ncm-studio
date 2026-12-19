@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ncm-studio"
-version = "1.0.0"
+version = "1.1.0"
 description = "Windows-first drag-and-drop NCM extractor, music-library organizer, cover/lyrics resolver and deterministic lyric cleaner"
 readme = "README.md"
 requires-python = ">=3.10"

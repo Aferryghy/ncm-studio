@@ -7,6 +7,6 @@ Nzix and kuon. See ``third_party/notices/lissettecarlr-ncmdump-LICENSE.txt``.
 
 from __future__ import annotations
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 APP_NAME = "NCM 曲库工坊"
 APP_NAME_EN = "NCM Studio"
