@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.audit/
+scratch_*
+dist/
+build/
+*.egg-info/
+artifacts/
+release/
+*.pfx
+*.p12
+*.key
+screenshots/main-window.png
+packaging/NCMStudio.spec
+packaging/NCMStudioCLI.spec

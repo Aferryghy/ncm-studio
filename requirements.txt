@@ -1,0 +1,8 @@
+# NCM Studio runtime dependencies (Python >= 3.10)
+# Qt is used only through QtCore/QtGui/QtWidgets/QtTest, which live in Essentials.
+PySide6-Essentials>=6.8,<7
+pycryptodome>=3.20
+mutagen>=1.47
+requests>=2.31
+Pillow>=10
+imageio-ffmpeg>=0.5

@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ncm-studio"
+version = "1.0.0"
+description = "Windows-first drag-and-drop NCM extractor, music-library organizer, cover/lyrics resolver and deterministic lyric cleaner"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "NCM Studio contributors" }]
+dependencies = [
+    "PySide6-Essentials>=6.8,<7",
+    "pycryptodome>=3.20",
+    "mutagen>=1.47",
+    "requests>=2.31",
+    "Pillow>=10",
+    "imageio-ffmpeg>=0.5",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+ncm-studio = "ncm_studio.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ncm_studio*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
