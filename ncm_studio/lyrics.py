@@ -255,19 +255,90 @@ def _attempt(stage: str, result: str, **extra: Any) -> dict[str, Any]:
     return d
 
 
-def find_sidecar(source_path: Path) -> Path | None:
-    """Find <source stem>.lrc next to the dropped NCM, case-insensitively."""
-    wanted = (source_path.stem + ".lrc").casefold()
+def _lyric_name_key(name: str) -> str:
+    """Normalize filename separators so common artist/title LRC names match."""
+    text = unicodedata.normalize("NFKC", name).casefold()
+    text = re.sub(r"[\s\-_–—－·•・]+", " ", text)
+    return text.strip()
+
+
+def _lyric_sidecar_candidates(meta: dict[str, Any] | None) -> list[str]:
+    if not isinstance(meta, dict):
+        return []
+    title = meta.get("title")
+    if not isinstance(title, str) or not title.strip():
+        return []
+    title = title.strip()
+    raw_artists = meta.get("artists") or []
+    if isinstance(raw_artists, str):
+        raw_artists = [raw_artists]
+    artists = [str(a).strip() for a in raw_artists if isinstance(a, (str, int, float)) and str(a).strip()]
+    artist_labels: list[str] = []
+    if artists:
+        artist_labels.extend([
+            "、".join(artists),
+            " / ".join(artists),
+            ", ".join(artists),
+            " & ".join(artists),
+            " ".join(artists),
+        ])
+        if len(artists) > 1:
+            # Many libraries put only the lead artist in the lyric filename.
+            artist_labels.append(artists[0])
+
+    candidates: list[str] = []
+    for artist in artist_labels:
+        candidates.extend([
+            f"{artist} - {title}",
+            f"{title} - {artist}",
+        ])
+    candidates.append(title)
+
+    seen: set[str] = set()
+    out: list[str] = []
+    for candidate in candidates:
+        key = _lyric_name_key(candidate)
+        if key and key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
+def find_sidecar(source_path: Path, meta: dict[str, Any] | None = None) -> Path | None:
+    """Find a local LRC beside the NCM.
+
+    Priority is the exact source stem (case-insensitive), then conservative
+    metadata names such as ``歌手 - 歌名.lrc``, ``歌名 - 歌手.lrc`` and
+    ``歌名.lrc``. Metadata matching only accepts an unambiguous single file at
+    each priority level, so an unrelated same-title LRC is never guessed.
+    """
+    source_path = Path(source_path)
     parent = source_path.parent
+    wanted = (source_path.stem + ".lrc").casefold()
     try:
         exact = parent / (source_path.stem + ".lrc")
         if exact.is_file():
             return exact
+        lrc_files: list[Path] = []
         for entry in parent.iterdir():
-            if entry.is_file() and entry.name.casefold() == wanted:
+            if not entry.is_file():
+                continue
+            if entry.name.casefold() == wanted:
                 return entry
+            if entry.suffix.casefold() == ".lrc":
+                lrc_files.append(entry)
     except OSError:
         return None
+
+    if not lrc_files:
+        return None
+    by_key: dict[str, list[Path]] = {}
+    for entry in lrc_files:
+        by_key.setdefault(_lyric_name_key(entry.stem), []).append(entry)
+    for candidate in _lyric_sidecar_candidates(meta):
+        matches = by_key.get(candidate, [])
+        if len(matches) == 1:
+            return matches[0]
     return None
 
 
@@ -304,7 +375,7 @@ def _local_attempts_and_result(
 ) -> LyricResolution | None:
     """Return resolution if embedded or sidecar lyrics are usable."""
     lyrics_tags = dict(existing_tags.get("lyrics_tags") or {})
-    order = ["LYRICS", "UNSYNCEDLYRICS", "SYNCEDLYRICS"]
+    order = ["LYRICS", "LYRIC", "UNSYNCEDLYRICS", "SYNCEDLYRICS"]
     keys = sorted(lyrics_tags.keys(), key=lambda k: (0 if k in order else 1, order.index(k) if k in order else 99, k))
     if not keys:
         attempts.append(_attempt("embedded_tag", "absent"))
@@ -338,7 +409,7 @@ def _local_attempts_and_result(
             )
         attempts.append(_attempt("embedded_tag", "unusable", key=key, reason="no_lyric_body_or_notice"))
 
-    sidecar = find_sidecar(source_path)
+    sidecar = find_sidecar(source_path, meta)
     if sidecar is None:
         attempts.append(_attempt("sidecar_lrc", "absent"))
     else:
@@ -369,11 +440,11 @@ def _local_attempts_and_result(
                         state="instrumental" if cleaned.is_instrumental else "local",
                         source="sidecar_lrc",
                         provider="local",
-                        source_description="同名 .lrc 侧车歌词（经确定性清洗）",
+                        source_description="本地 .lrc 侧车歌词（经确定性清洗）",
                         cleaned=cleaned,
                         raw_backup_bytes=raw_bytes,
                         attempts=attempts,
-                        match_basis=[f"同名侧车 {sidecar.name}", f"源编码 {cleaned.encoding}"],
+                        match_basis=[f"本地侧车 {sidecar.name}", f"源编码 {cleaned.encoding}"],
                         note="纯音乐提示（本地侧车）" if cleaned.is_instrumental else "",
                     )
                 attempts.append(_attempt("sidecar_lrc", "unusable", filename=sidecar.name, reason="no_lyric_body_or_notice", encoding=cleaned.encoding))

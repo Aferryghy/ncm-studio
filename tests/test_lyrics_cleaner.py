@@ -68,12 +68,48 @@ def test_cleaner_is_deterministic_and_preserves_original_semantics():
     assert again.credits == cleaned.credits
     assert again.metadata == cleaned.metadata
 
-    # Credit stripping is opt-in and never destroys raw/classification data.
+    # Credit stripping is available explicitly and never destroys raw data.
     stripped = clean_lyrics_bytes(raw_bytes, strip_credits=True)
     assert "作词 : 示例作者" not in stripped.cleaned_text
     assert "作词 : 示例作者" in stripped.credits
     assert "[00:01.200][00:03.400]第一句 歌词" in stripped.cleaned_text
     assert stripped.raw_text == DIRTY.lstrip("\ufeff")
+
+
+def test_default_cleaning_removes_links_promo_copy_and_credits():
+    raw = "\n".join(
+        [
+            "[ti:夜航]",
+            "[ar:歌手甲]",
+            "[00:01.00]夜航",
+            "[00:02.00]词：张三",
+            "[00:03.00]曲：李四",
+            "[00:04.00]QQ音乐享有本翻译作品的著作权",
+            "[00:05.00]未经许可不得翻唱或使用",
+            "[00:06.00]更多好听歌曲请关注微信公众号：示例音乐",
+            "[00:07.00]官方微博：https://weibo.com/example",
+            "[00:08.00]www.example.com 超清音质",
+            "[00:09.00]支持正版，购买数字专辑",
+            "[00:10.00]穿过人海与你相拥",
+        ]
+    ) + "\n"
+    # The application enables this by default; the low-level parser keeps the
+    # flag for callers that need to inspect credits in classified form.
+    cleaned = parse_lyrics(raw, strip_credits=True)
+
+    assert cleaned.cleaned_text == (
+        "[ti:夜航]\n"
+        "[ar:歌手甲]\n"
+        "[00:01.00]夜航\n"
+        "[00:10.00]穿过人海与你相拥\n"
+    )
+    assert cleaned.credits == ["词：张三", "曲：李四"]
+    assert cleaned.stats["promo_lines"] >= 6
+    assert cleaned.stats["urls_removed"] == 2
+    assert cleaned.stats["credit_lines_removed"] == 2
+    # Diagnostics still retain the original text for audit; only output is clean.
+    assert "https://weibo.com/example" in cleaned.raw_text
+    assert "穿过人海与你相拥" in cleaned.cleaned_text
 
 
 def test_pure_music_notice_is_distinct_from_lyric_body():

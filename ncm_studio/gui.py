@@ -512,6 +512,7 @@ class NCMStudioWindow(QMainWindow):
         "fetch_lyrics_online",
         "use_lrclib",
         "strip_credits",
+        "remove_source",
         "embed_lyrics_in_flac",
         "allow_legacy_gb18030",
         "max_workers",
@@ -547,7 +548,7 @@ class NCMStudioWindow(QMainWindow):
         self._refresh_restore_available()
         self._refresh_controls()
         self._refresh_overall()
-        self._log(f"{APP_NAME} {__version__} 已就绪 · 源 NCM 默认保留，转换先写临时文件再原子发布")
+        self._log(f"{APP_NAME} {__version__} 已就绪 · 仅保留转换后的文件；落盘校验成功后才会清理源 NCM 与同名原歌词")
         if initial_inputs:
             self.add_paths(list(initial_inputs))
 
@@ -582,7 +583,7 @@ class NCMStudioWindow(QMainWindow):
         titles.addWidget(subtitle)
         hl.addLayout(titles)
         hl.addStretch(1)
-        badge = QLabel("本地优先 · 源 NCM 不改动")
+        badge = QLabel("本地优先 · 仅保留转换结果")
         badge.setObjectName("headerBadge")
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         hl.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -788,7 +789,7 @@ class NCMStudioWindow(QMainWindow):
         g, body = self._make_group("输出与冲突")
         body.addWidget(self._field_label("输出布局"))
         self.output_mode_combo = QComboBox()
-        self.output_mode_combo.addItem("按 歌手 / 专辑 归档", "organize")
+        self.output_mode_combo.addItem("按 语种 / 歌手 归档", "organize")
         self.output_mode_combo.addItem("平铺到输出目录", "archive")
         self._compact_combo(self.output_mode_combo)
         body.addWidget(self.output_mode_combo)
@@ -810,7 +811,10 @@ class NCMStudioWindow(QMainWindow):
         self.conflict_combo.addItem("显式覆盖（仅校验为本工具发布产物）", "overwrite")
         self._compact_combo(self.conflict_combo)
         body.addWidget(self.conflict_combo)
-        body.addWidget(self._hint("默认保留源 .ncm。写入使用同目录临时文件，再原子替换；失败或取消会清理暂存。"))
+        self.remove_source_chk = QCheckBox("仅保留转换结果（成功后移除源 NCM 与同名原歌词）")
+        self.remove_source_chk.setChecked(True)
+        body.addWidget(self.remove_source_chk)
+        body.addWidget(self._hint("默认清理源 .ncm 和实际采用的原歌词；仅当音频与歌词落盘并校验成功后才删除，失败或取消不删源文件。写入先落同目录临时文件再原子替换。"))
         sp.addWidget(g)
 
         # --- group: MP3
@@ -830,7 +834,7 @@ class NCMStudioWindow(QMainWindow):
         self.device_cover_chk = QCheckBox("设备兼容规范化（JPEG · ≤960px · RGB）")
         body.addWidget(self.fetch_cover_chk)
         body.addWidget(self.device_cover_chk)
-        body.addWidget(self._hint("优先内嵌 NCM 原始封面；仅缺失时联网。启用规范化时保留原始封面备份，不重编码音频。"))
+        body.addWidget(self._hint("优先内嵌 NCM 原始封面；仅缺失时联网。启用规范化时只调整输出文件的封面，不重编码音频、不另存原封面。"))
         sp.addWidget(g)
 
         # --- group: lyrics
@@ -838,11 +842,12 @@ class NCMStudioWindow(QMainWindow):
         self.fetch_lyrics_chk = QCheckBox("联网获取主歌词（songId 精确优先）")
         self.lrclib_chk = QCheckBox("启用 LRCLIB 备用源（仅高置信自动应用）")
         self.embed_lyrics_chk = QCheckBox("同步嵌入清洗后的主歌词到 FLAC")
-        self.strip_credits_chk = QCheckBox("清洗时移除署名 / 制作信息行")
+        self.strip_credits_chk = QCheckBox("清洗时移除署名 / 制作信息等噪声行（推荐）")
+        self.strip_credits_chk.setChecked(True)
         self.legacy_chk = QCheckBox("兼容旧 GB18030 歌词（仅无 UTF 标记时）")
         for chk in (self.fetch_lyrics_chk, self.lrclib_chk, self.embed_lyrics_chk, self.strip_credits_chk, self.legacy_chk):
             body.addWidget(chk)
-        body.addWidget(self._hint("只做确定性格式清洗：不改写正文、不伪造时间戳，保留多时间标签；侧车 LRC 为主，翻译单独保存，原文有备份。"))
+        body.addWidget(self._hint("优先读取本地已有歌词（内嵌、同名或按歌曲信息匹配的 .lrc）；联网只作补充。清洗会去掉网址、JSON 残留、宣传语、署名制作行、重复行与多余空白，不改写正文、不伪造时间戳；翻译单独保存，不保留原歌词备份。"))
         sp.addWidget(g)
 
         # --- group: performance & session
@@ -934,6 +939,11 @@ class NCMStudioWindow(QMainWindow):
                     for key in self.PREF_KEYS:
                         if key in raw:
                             data[key] = raw[key]
+                    # v1 的界面把 strip_credits 默认设为未勾选；升级时按新的推荐默认值
+                    # 清洗，避免旧偏好让网址/署名等噪声继续漏进歌词。
+                    if raw.get("_prefs_version") != 2:
+                        data.pop("strip_credits", None)
+                        data.pop("remove_source", None)
                     if isinstance(raw.get("last_input_dir"), str):
                         self._last_input_dir = raw["last_input_dir"]
         except Exception:
@@ -950,6 +960,7 @@ class NCMStudioWindow(QMainWindow):
             public = settings.public_dict()
             payload = {key: public.get(key) for key in self.PREF_KEYS}
             payload["last_input_dir"] = self._last_input_dir
+            payload["_prefs_version"] = 2
             path = self._prefs_path()
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(".tmp")
@@ -979,6 +990,7 @@ class NCMStudioWindow(QMainWindow):
                 ("fetch_lyrics_chk", "fetch_lyrics_online"),
                 ("lrclib_chk", "use_lrclib"),
                 ("strip_credits_chk", "strip_credits"),
+                ("remove_source_chk", "remove_source"),
                 ("embed_lyrics_chk", "embed_lyrics_in_flac"),
                 ("legacy_chk", "allow_legacy_gb18030"),
             ):
@@ -1003,6 +1015,7 @@ class NCMStudioWindow(QMainWindow):
             fetch_lyrics_online=self.fetch_lyrics_chk.isChecked(),
             use_lrclib=self.lrclib_chk.isChecked(),
             strip_credits=self.strip_credits_chk.isChecked(),
+            remove_source=self.remove_source_chk.isChecked(),
             embed_lyrics_in_flac=self.embed_lyrics_chk.isChecked(),
             allow_legacy_gb18030=self.legacy_chk.isChecked(),
             max_workers=self.workers_spin.value(),

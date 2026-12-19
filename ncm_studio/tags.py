@@ -152,6 +152,11 @@ def parse_ncm_metadata(raw: dict[str, Any]) -> dict[str, Any]:
     fmt_claim = raw.get("format")
     fmt_claim = str(fmt_claim).strip().lower()[:16] if fmt_claim is not None else None
     bitrate = raw.get("bitrate")
+    lyrics_tags: dict[str, str] = {}
+    for raw_key, tag_key in (("lyric", "LYRICS"), ("lyrics", "LYRICS"), ("lrc", "LYRICS")):
+        value = raw.get(raw_key)
+        if isinstance(value, str) and value.strip() and tag_key not in lyrics_tags:
+            lyrics_tags[tag_key] = value
     return {
         "title": title,
         "artists": artists,
@@ -161,6 +166,7 @@ def parse_ncm_metadata(raw: dict[str, Any]) -> dict[str, Any]:
         "album_pic": album_pic,
         "format_claim": fmt_claim,
         "bitrate": bitrate if isinstance(bitrate, (int, float)) else None,
+        "lyrics_tags": lyrics_tags,
     }
 
 
@@ -229,7 +235,7 @@ def read_audio_tags(path: str | Path, fmt: str) -> dict[str, Any]:
                 if c:
                     cleaned_artists.append(c)
             out["artists"] = _dedupe_names(cleaned_artists)
-            for key in ("LYRICS", "UNSYNCEDLYRICS", "SYNCEDLYRICS"):
+            for key in ("LYRICS", "LYRIC", "UNSYNCEDLYRICS", "SYNCEDLYRICS"):
                 text = _first_vorbis(tags, key)
                 if text is not None:
                     out["lyrics_tags"][key] = text
@@ -334,7 +340,7 @@ def merge_trusted_metadata(existing: dict[str, Any], ncm: dict[str, Any]) -> dic
     return merged
 
 
-LOW_CREDIT_KEYS = {"LYRICS", "UNSYNCEDLYRICS", "SYNCEDLYRICS"}
+LOW_CREDIT_KEYS = {"LYRICS", "LYRIC", "UNSYNCEDLYRICS", "SYNCEDLYRICS"}
 
 
 def plan_mutations(

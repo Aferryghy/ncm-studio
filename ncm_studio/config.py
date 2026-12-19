@@ -28,9 +28,12 @@ class Settings:
     fetch_cover_online: bool = True
     fetch_lyrics_online: bool = True
     use_lrclib: bool = True
-    strip_credits: bool = False
+    strip_credits: bool = True
     embed_lyrics_in_flac: bool = False
     allow_legacy_gb18030: bool = True
+    # Only converted files are kept by default. Deletion happens after every
+    # output of an item has been published, re-read and verified.
+    remove_source: bool = True
     # Performance / endpoints
     max_workers: int = 2
     ffmpeg_path: str | None = None
@@ -105,4 +108,3 @@ def data_root(settings: Settings | None = None) -> Path:
 
 def default_report_dir(settings: Settings | None = None) -> Path:
     return data_root(settings) / "reports"
-

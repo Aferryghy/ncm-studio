@@ -106,8 +106,7 @@ def test_window_runs_real_engine_in_qthread_and_never_persists_cookie(qapp, tmp_
     out = tmp_path / "输出目录·中文"
     window = _make_window(qapp, tmp_path, monkeypatch, out)
     try:
-        ncm, _lrc = _fixture_ncm(ffmpeg_exe, tmp_path / "_build", tmp_source, "星海·测试曲", song_id=101)
-        source_hash = _sha(ncm)
+        ncm, lrc = _fixture_ncm(ffmpeg_exe, tmp_path / "_build", tmp_source, "星海·测试曲", song_id=101)
         secret = "MUSIC_U=super-secret-cookie-value-98765; __csrf=csrf-secret-12345"
         window.cookie_edit.setText(secret)
 
@@ -134,7 +133,9 @@ def test_window_runs_real_engine_in_qthread_and_never_persists_cookie(qapp, tmp_
         assert "完成" in window.job_status_label.text()
         assert window.overall_bar.value() == 100
         # Same item object should have received live updates and a final result.
-        assert _sha(ncm) == source_hash  # source NCM retained untouched
+        # Converted outputs are the only files kept; source NCM and its LRC are removed.
+        assert not ncm.exists() and not lrc.exists()
+        assert job["items"][0]["result"]["source_removed"] is True
         media = sorted(out.glob("*.flac"))
         assert len(media) == 1
         sidecar_lrc = sorted(out.glob("*.lrc"))
@@ -228,6 +229,7 @@ def test_dropzone_accepts_local_drop_and_recursive_folder_end_to_end(qapp, tmp_p
         assert {Path(it["source_path"]).name for it in job["items"]} == {one.name, two.name}
         assert len(job["items"]) == 2  # overlapping folder + file were de-duplicated
         assert all(it["status"] == "completed" for it in job["items"])
+        assert not one.exists() and not two.exists()
         assert len(list(out.glob("*.flac"))) == 2
         assert window.table.rowCount() == 2
         # The unrelated .txt file inside the folder was ignored by discovery.

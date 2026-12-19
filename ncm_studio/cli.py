@@ -25,7 +25,7 @@ def build_parser() -> argparse.ArgumentParser:
     conv = sub.add_parser("convert", help="转换一个或多个 .ncm 文件 / 文件夹，并写出 JSON 报告")
     conv.add_argument("inputs", nargs="*", help=".ncm 文件，或包含它们的递归文件夹（--resume 时可省略）")
     conv.add_argument("-o", "--output-dir", default=None, help="输出根目录；省略时为源文件旁的 NCM整理输出（archive 模式为源目录）")
-    conv.add_argument("--archive", action="store_true", help="平铺到输出根目录，不按 歌手/专辑 归档")
+    conv.add_argument("--archive", action="store_true", help="平铺到输出根目录，不按 语种/歌手 归档")
     conv.add_argument("--conflict", choices=ALLOWED_CONFLICTS, default="skip", help="目标已存在：skip / rename / overwrite")
     conv.add_argument("--mp3-policy", choices=ALLOWED_MP3_POLICIES, default="preserve", help="内部 MP3：preserve 原样保留 / skip 跳过 / transcode-flac 显式有损转码")
     conv.add_argument("--workers", type=int, default=2, help="并行文件数（1–8）")
@@ -34,7 +34,9 @@ def build_parser() -> argparse.ArgumentParser:
     conv.add_argument("--no-lrclib", action="store_true", help="不启用 LRCLIB 备用歌词源")
     conv.add_argument("--device-compat-cover", action="store_true", help="将封面规范化为兼容设备（JPEG、≤960、RGB、非渐进、无透明）")
     conv.add_argument("--embed-lyrics", action="store_true", help="额外把清洗后的主歌词嵌入 FLAC 标签（仍保留侧车 .lrc）")
-    conv.add_argument("--strip-credits", action="store_true", help="清洗时移除署名/制作信息行（原备份保留）")
+    conv.add_argument("--keep-credits", action="store_true", help="保留作词/作曲/制作人员等署名行（默认移除）")
+    conv.add_argument("--strip-credits", action="store_true", help=argparse.SUPPRESS)  # 兼容旧命令；现为默认行为
+    conv.add_argument("--keep-source", action="store_true", help="转换成功后保留源 NCM 和已采用的原歌词（默认校验成功后删除）")
     conv.add_argument("--allow-utf-only", action="store_true", help="禁用旧 GB18030 歌词解码，仅接受严格 UTF-8/UTF-16")
     conv.add_argument("--data-dir", default=None, help="状态/报告/缓存目录；默认 %%LOCALAPPDATA%%\\NCMStudio")
     conv.add_argument("--ffmpeg", default=None, help="指定 ffmpeg 可执行文件；默认自动发现 imageio-ffmpeg / PATH")
@@ -66,9 +68,10 @@ def _make_settings(ns: argparse.Namespace) -> Settings:
         fetch_cover_online=not ns.no_cover_online,
         fetch_lyrics_online=not ns.no_lyrics_online,
         use_lrclib=not ns.no_lrclib,
-        strip_credits=ns.strip_credits,
+        strip_credits=not ns.keep_credits,
         embed_lyrics_in_flac=ns.embed_lyrics,
         allow_legacy_gb18030=not ns.allow_utf_only,
+        remove_source=not ns.keep_source,
         max_workers=ns.workers,
         ffmpeg_path=ns.ffmpeg,
         data_dir=ns.data_dir,
@@ -119,6 +122,8 @@ def run_convert(ns: argparse.Namespace) -> int:
             output_mode="archive" if ns.archive else (engine.settings.output_mode if ns.output_dir is None and not ns.archive else engine.settings.output_mode),
             conflict_policy=ns.conflict if ns.conflict != "skip" else engine.settings.conflict_policy,
             max_workers=ns.workers if ns.workers != 2 else engine.settings.max_workers,
+            remove_source=not ns.keep_source,
+            strip_credits=not ns.keep_credits,
             cookie=settings.cookie,
         )
     else:

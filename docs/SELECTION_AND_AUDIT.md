@@ -26,7 +26,7 @@
 - **无损直出与有损转码分层**：原生 FLAC 载荷逐字节保留，标签/封面只经 mutagen 修改元数据；MP3 默认原样保留并明确标注“有损源（非无损）”；仅在用户显式选择 `transcode-flac` 时才用 ffmpeg 解码再编码，输出即便真实是 FLAC 也强制 `delivered_lossless=false`、`transcoded=true`。
 - **PySide6 而非 PyQt6**：Windows 打包/部署可用 LGPL 的 Qt Essentials，本界面只用 QtCore/QtGui/QtWidgets/QtTest，不引入 WebView/浏览器内核；原生拖拽与 `QThread` 足够。
 - **不自写解码/编码器或标签格式解析器**：音频严格解码与转码交给 ffmpeg（可替换路径），ID3/Vorbis/MP4 标签交给 mutagen，图片完整解码/缩放/透明压平交给 Pillow，NCM 容器层保持小而可测试。
-- **可审计性优先于功能堆叠**：每个阶段的状态、原始/清洗歌词备份、封面原图与嵌入图备份、JSON 报告和工程化测试均可检查；不调用 LLM 改歌词，不静默覆盖同名文件。
+- **可审计性优先于功能堆叠**：每个阶段的状态、清洗统计、歌词来源、最终输出哈希、源清理清单、JSON 报告和工程化测试均可检查；不调用 LLM 改歌词，不静默覆盖同名文件。当前维护改版只保留转换成品（含清洗后的歌词侧车），不再另存原始歌词/封面备份或原始 NCM。
 
 ## 4. 架构摘要
 
@@ -40,7 +40,8 @@
 |---|---|---|
 | M0 研究与选型 | 本地参考盘点、四仓库审计、许可证落盘、指南约束 | `third_party/NOTICE.md`、`notices/`、本文档 |
 | M1 容器与验证内核 | 流式 NCM 提取、严格错误类型、魔数格式识别、flac 指纹/ffmpeg PCM、原子写入工具 | 容器/流水线测试、真实上游样本 |
-| M2 整理与歌词内核 | 可信标签合并、封面原图优先/规范化、歌词清洗/置信度/多源回退/侧车与备份 | `test_pipeline.py`、`test_resolver.py`、`test_lyrics_cleaner.py` |
+| M2 整理与歌词内核 | 可信标签合并、封面原图优先/规范化、本地歌词发现、歌词清洗/置信度/多源回退、原文零备份 | `test_pipeline.py`、`test_resolver.py`、`test_lyrics_cleaner.py`、`test_sidecar.py` |
+| M2.1 维护改版（当前源码） | 校验后清理源 NCM/已采用原歌词、歌词去网址/宣传语/署名与 JSON 展开、`语种/歌手/歌曲` 分类 | 51 项 pytest（含 `test_language.py`、新增流水线回归） |
 | M3 状态机与 CLI | 可恢复作业、逐项阶段事件、取消/重试/跳过、JSON 报告、凭据脱敏 | `test_cli.py`、取消/恢复/重试测试、`run_acceptance.py` |
 | M4 PySide6 GUI | 拖拽多文件/递归文件夹、队列/逐项阶段进度、设置、取消/继续/重试、报告按钮、Cookie 不落盘 | `test_gui.py`（真实 Engine + QThread/拖拽）、`screenshots/` |
-| M5 验收与交付 | 规范样例 + 上游真实样本 + 可选实时接口探测 + 全量测试/文档 | 35 项 pytest、5 个离线验收场景、实时接口摘要 |
+| M5 v1.0.0 验收与交付（历史） | 规范样例 + 上游真实样本 + 可选实时接口探测 + 全量测试/文档 | v1.0.0 的历史测试记录、5 个离线验收场景、实时接口摘要 |

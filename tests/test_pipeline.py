@@ -3,7 +3,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import shutil
 import threading
 from pathlib import Path
 
@@ -101,7 +100,8 @@ def test_publish_disk_full_cleans_partial_sidecars_and_can_be_retried(
     # rolled back rather than leaving a misleading half-song on disk.
     assert not any(p.is_file() for p in (tmp_path / "output").rglob("*"))
     assert not any(p.name.endswith(".tmp") for p in (tmp_path / "output").rglob("*"))
-    assert _sha(src) == source_before
+    # A failed publish is not a conversion: both originals stay in place.
+    assert _sha(src) == source_before and src.with_suffix(".lrc").is_file()
 
     # The same job can be retried without re-submitting and publishes atomically.
     resumed = engine.run_job(job, retry_failed=True)
@@ -113,8 +113,12 @@ def test_publish_disk_full_cleans_partial_sidecars_and_can_be_retried(
     assert done["result"]["output"]["published"] is True
     assert done["result"]["audio"]["metadata_edit_verification"]["ok"] is True
     assert out.with_suffix(".lrc").read_text(encoding="utf-8") == "[00:01.00]第一句\n"
-    assert _sha(src) == source_before
-    assert any("backup_original_lyrics" == k for k in done["result"]["lyrics"]["backup_paths"])
+    # Only converted outputs remain after a verified publish.
+    assert not src.exists() and not src.with_suffix(".lrc").exists()
+    assert done["result"]["source_removed"] is True
+    assert {Path(p).name for p in done["result"]["source_removed_paths"]} == {"磁盘满容错.ncm", "磁盘满容错.lrc"}
+    assert done["result"]["lyrics"]["backup_paths"] == {}
+    assert sorted(p.name for p in _media_outputs(tmp_path / "output")) == ["磁盘满容错.flac", "磁盘满容错.lrc"]
 
 
 def test_native_flac_is_byte_exact_before_tags_and_audio_frames_stay_identical(tmp_source, tmp_path, ffmpeg_exe, fake_online):
@@ -122,7 +126,7 @@ def test_native_flac_is_byte_exact_before_tags_and_audio_frames_stay_identical(t
     png = make_cover_png(tmp_path / "_build" / "cover.png", width=640, height=640, seed=3)
     meta = sample_metadata(song_id=101, fmt="flac", pic=1)
     src = _write_ncm(tmp_source, "原生无损·中文.ncm", payload, metadata=meta, cover=png)
-    src_hash, src_size = _sha(src), src.stat().st_size
+    src_hash = _sha(src)
     baseline = flac_fingerprint(tmp_path / "_build" / "源.flac")
 
     engine = _engine(tmp_path, fake_online, fetch_lyrics_online=True, fetch_cover_online=True)
@@ -154,6 +158,10 @@ def test_native_flac_is_byte_exact_before_tags_and_audio_frames_stay_identical(t
 
     out = Path(result["delivered"]["path"])
     assert out.suffix.lower() == ".flac" and out.is_file()
+    # Organize layout is 语种/歌手/歌曲.ext: no album directory, no repeated artist.
+    assert out == tmp_path / "output" / "中文" / "歌手甲、歌手乙、歌手丙" / "星海测试曲.flac"
+    assert meta["album"] not in out.parts
+    assert "歌手甲" not in out.stem
     after = flac_fingerprint(out)
     assert after["audio_sha256"] == baseline["audio_sha256"]  # FLAC frames region byte-identical
     assert after["streaminfo_sha256"] == baseline["streaminfo_sha256"]  # STREAMINFO untouched
@@ -163,8 +171,11 @@ def test_native_flac_is_byte_exact_before_tags_and_audio_frames_stay_identical(t
     assert tags["title"] == meta["musicName"] and tags["album"] == meta["album"]
     assert tags["artists"] == ["歌手甲", "歌手乙", "歌手丙"]
     assert tags["cover_bytes"] == png and tags["picture_count"] == 1
-    # Source preserved byte-for-byte; only metadata block differs from the extracted payload.
-    assert _sha(src) == src_hash and src.stat().st_size == src_size
+    # Source was untouched until publish, then removed; only converted output remains.
+    assert not src.exists()
+    assert result["source_removed"] is True and result["source_preserved"] is False
+    assert result["source_removed_paths"] == [str(src)]
+    assert _media_outputs(tmp_path / "output") == [out]
     assert _sha(out) != src_hash  # tags/cover actually changed
     assert result["source_sha256_before"] == result["source_sha256_after"] == src_hash
     cover = result["cover"]
@@ -208,9 +219,11 @@ def test_lossy_to_flac_requires_explicit_opt_in_and_is_never_called_lossless(tmp
     job, _ = engine.new_job([str(src)])
     job = engine.run_job(job)
     assert Path(job["items"][0]["result"]["delivered"]["path"]).suffix == ".mp3"
-    shutil.rmtree(tmp_path / "output", ignore_errors=True)
+    assert not src.exists()
 
     # Explicit opt-in: real FLAC container, but visibly marked as transcoded from lossy MP3.
+    src = _write_ncm(tmp_source, "显式转码.ncm", mp3.read_bytes(), metadata=sample_metadata(song_id=203, fmt="mp3"))
+    source_before = _sha(src)
     engine = _engine(tmp_path, fake_online, mp3_policy="transcode-flac", output_dir=str(tmp_path / "output_tx"))
     job, _ = engine.new_job([str(src)])
     job = engine.run_job(job)
@@ -226,7 +239,9 @@ def test_lossy_to_flac_requires_explicit_opt_in_and_is_never_called_lossless(tmp
     assert delivered["format"] == "flac" and delivered["lossless_source"] is False
     assert delivered["delivered_lossless"] is False and delivered["transcoded"] is True
     assert audio["strict_verified"] is True
-    assert _sha(src) == hashlib.sha256(src.read_bytes()).hexdigest()
+    assert not src.exists()
+    assert res["source_removed"] is True
+    assert res["source_sha256_before"] == res["source_sha256_after"] == source_before
 
 
 def test_missing_cover_is_fetched_from_official_song_detail_and_normalized_for_devices(tmp_source, tmp_path, ffmpeg_exe, fake_online):
@@ -257,11 +272,11 @@ def test_missing_cover_is_fetched_from_official_song_detail_and_normalized_for_d
     # Audio remains exact even though bytes changed for cover/tags.
     assert res["audio"]["metadata_edit_verification"]["ok"] is True
     assert res["audio"]["metadata_edit_verification"]["strict_decode_ok"] is True
-    # Original cover asset kept by the app, distinct from the normalized embedded copy.
+    # Converted output only: neither original cover backups nor source NCM remain.
     backup_files = [p for p in (tmp_path / "output").rglob("*") if p.is_file() and ".ncm_studio" in p.parts]
-    assert len(backup_files) == 2
-    assert any(p.read_bytes() == rgba for p in backup_files)
-    assert any(p.read_bytes() == tags["cover_bytes"] for p in backup_files)
+    assert backup_files == [] and cover["backup_paths"] == {}
+    assert not src.exists() and res["source_removed"] is True
+    assert _media_outputs(tmp_path / "output") == [out]
 
 
 def test_original_cover_is_preferred_over_online_even_when_online_enabled(tmp_source, tmp_path, ffmpeg_exe, fake_online):
@@ -302,8 +317,9 @@ def test_missing_tags_and_lyrics_are_tolerated_without_inventing_metadata(tmp_so
     sparse_result = _item(job, "残缺字段")["result"]
     sparse_tags = read_audio_tags(Path(sparse_result["delivered"]["path"]), "flac")
     assert sparse_tags["title"] == "只有标题" and sparse_tags["artists"] == [] and sparse_tags["album"] is None
-    # Source with missing metadata preserved untouched.
-    assert _sha(no_meta) == hashlib.sha256(no_meta.read_bytes()).hexdigest()
+    # Missing optional metadata is not a conversion failure: sources are cleaned too.
+    assert not no_meta.exists() and not sparse.exists()
+    assert no_result["source_removed"] is True and sparse_result["source_removed"] is True
 
 
 def test_official_lyrics_unicode_cleaning_sidecars_backup_translation_and_optional_embed(tmp_source, tmp_path, ffmpeg_exe, fake_online):
@@ -331,9 +347,10 @@ def test_official_lyrics_unicode_cleaning_sidecars_backup_translation_and_option
     assert "[00:01.20][00:03.40]第一句 中文歌词 & 回声" in text
     assert text.count("第一句 中文歌词 & 回声") == 1
     assert "[00:02.50]纯音乐，请欣赏\n" in text
-    # Raw source bytes kept as backup under a non-colliding hidden folder.
-    backups = ly["backup_paths"]
-    assert backups and any(Path(p).read_bytes() == raw for p in backups.values())
+    # Outputs contain only converted files; no raw lyric backups are kept.
+    assert ly["backup_paths"] == {}
+    assert not src.exists() and res["source_removed"] is True
+    assert not any(".ncm_studio" in p.parts for p in (tmp_path / "output").rglob("*"))
     # Translation separate as a sidecar and never polluted the main lyric.
     tr_paths = ly["translation_paths"]
     assert tr_paths.get("main") and Path(tr_paths["main"]).is_file()
@@ -350,7 +367,7 @@ def test_official_lyrics_unicode_cleaning_sidecars_backup_translation_and_option
     assert "SUPER_SECRET_COOKIE" not in public
 
 
-def test_existing_same_name_lrc_is_preferred_and_cleaned_with_original_preserved(tmp_source, tmp_path, ffmpeg_exe, fake_online):
+def test_existing_same_name_lrc_is_preferred_cleaned_and_original_removed(tmp_source, tmp_path, ffmpeg_exe, fake_online):
     payload = make_audio(ffmpeg_exe, "flac", tmp_path / "_build" / "side.flac").read_bytes()
     src = _write_ncm(tmp_source, "同名歌词.ncm", payload, metadata=sample_metadata(song_id=5151, fmt="flac", title="同名歌词"))
     raw = "\ufeff[00:02.00]本地同名LRC优先\r\n[00:02.00]本地同名LRC优先\r\n".encode("utf-8")
@@ -365,9 +382,12 @@ def test_existing_same_name_lrc_is_preferred_and_cleaned_with_original_preserved
     out = Path(res["delivered"]["path"])
     sidecar = out.with_suffix(".lrc")
     assert sidecar.read_text(encoding="utf-8") == "[00:02.00]本地同名LRC优先\n"
-    assert any(Path(p).read_bytes() == raw for p in res["lyrics"]["backup_paths"].values())
-    # The user's original adjacent sidecar is never overwritten or deleted.
-    assert src.with_suffix(".lrc").read_bytes() == raw
+    assert res["lyrics"]["backup_paths"] == {}
+    # Both the source NCM and the local LRC it consumed are removed after publish.
+    assert not src.exists() and not src.with_suffix(".lrc").exists()
+    assert res["source_removed"] is True
+    assert {Path(p).name for p in res["source_removed_paths"]} == {"同名歌词.ncm", "同名歌词.lrc"}
+    assert res["delivered"]["path"] == str(tmp_path / "output" / "中文" / "歌手甲、歌手乙、歌手丙" / "同名歌词.flac")
 
 
 def test_same_metadata_names_are_disambiguated_and_never_overwrite(tmp_source, tmp_path, ffmpeg_exe, fake_online):
@@ -385,7 +405,11 @@ def test_same_metadata_names_are_disambiguated_and_never_overwrite(tmp_source, t
     assert len(set(outs)) == 2 and all(p.is_file() for p in outs)
     assert {_sha(p) for p in outs} == {hashlib.sha256(a).hexdigest(), hashlib.sha256(b).hexdigest()} or len({_sha(p) for p in outs}) == 2
     assert sorted(_media_outputs(tmp_path / "output")) == sorted(outs)
-    # Re-running with skip policy touches neither existing output nor source.
+    assert not f1.exists() and not f2.exists()
+    assert all(it["result"]["source_removed"] is True for it in job["items"])
+    # Re-running with skip policy touches neither existing outputs nor the fresh inputs.
+    f1 = _write_ncm(tmp_source / "a", "同名歌.ncm", a, metadata=meta)
+    f2 = _write_ncm(tmp_source / "b", "同名歌.ncm", b, metadata=meta)
     before = {p: (_sha(p), p.stat().st_mtime_ns, p.stat().st_size) for p in outs}
     sources_before = {p: _sha(p) for p in (f1, f2)}
     skip_engine = _engine(tmp_path, fake_online, conflict_policy="skip", max_workers=2)
@@ -499,17 +523,25 @@ def test_stale_running_item_and_committed_publish_are_recovered_without_republis
 
     # Scenario A: process died after fsyncing outputs and recording the publish intent,
     # before marking the item completed. Recovery validates the intent and adopts it.
+    src = _write_ncm(tmp_source, "中断恢复.ncm", payload, metadata=sample_metadata(song_id=9090, title="中断恢复", fmt="flac"))
+    source_cleanup = [{"role": "source_ncm", "path": str(src), "sha256": _sha(src)}]
     job_a, _ = engine.new_job([str(src)])
     it = job_a["items"][0]
     it["status"] = "running"
     it["result"] = original_result
-    it["_publish_intent"] = {"files": [{"path": str(out), "size": out.stat().st_size, "sha256": _sha(out), "role": "audio"}]}
+    it["result"].update({"source_removed": False, "source_preserved": None, "source_removed_paths": []})
+    it["result"]["output"]["source_removed"] = False
+    it["_publish_intent"] = {
+        "files": [{"path": str(out), "size": out.stat().st_size, "sha256": _sha(out), "role": "audio"}],
+        "source_cleanup": source_cleanup,
+    }
     engine.store.save(job_a)
     before_stat = (out.stat().st_mtime_ns, _sha(out))
     job_a = engine.run_job(job_a)
     rec = job_a["items"][0]
     assert rec["status"] == "completed" and rec["attempts"] == 0  # no re-extraction / re-publish occurred
     assert any("崩溃恢复" in h.get("detail", "") for h in rec["stage_history"])
+    assert rec["result"]["source_removed"] is True and not src.exists()
     assert (out.stat().st_mtime_ns, _sha(out)) == before_stat
 
     # Scenario B: process died while still running, leaving only private work dir/stale state.
@@ -543,3 +575,198 @@ def test_retry_failed_reprocesses_only_failed_items(tmp_source, tmp_path, ffmpeg
     assert _item(job, "好文件")["attempts"] == good_attempts
     assert _item(job, "坏文件")["status"] == "completed" and _item(job, "坏文件")["attempts"] == 2
     assert job["status"] == "completed"
+
+
+def test_embedded_ncm_lyrics_are_cleaned_and_used_without_online_lookup(
+    tmp_source, tmp_path, ffmpeg_exe, fake_online
+):
+    payload = make_audio(ffmpeg_exe, "flac", tmp_path / "_build" / "embedded.flac").read_bytes()
+    raw = (
+        "[ti:本地内嵌歌词]\n"
+        "[00:01.00]风从海上来\n"
+        "[00:02.00]作词：示例作者\n"
+        "[00:03.00]更多好听歌曲请访问 www.example.com\n"
+        "[00:04.00]风从海上来\n"
+    )
+    meta = dict(
+        sample_metadata(song_id=6101, title="本地内嵌歌词", artists=[["歌手甲"]], fmt="flac"),
+        lyric=raw,
+    )
+    src = _write_ncm(tmp_source, "内嵌歌词.ncm", payload, metadata=meta)
+    engine = _engine(tmp_path, fake_online, fetch_lyrics_online=True)
+    job, _ = engine.new_job([str(src)])
+    job = engine.run_job(job)
+    res = job["items"][0]["result"]
+
+    assert job["items"][0]["status"] == "completed", res.get("error")
+    assert res["lyrics"]["state"] == "local"
+    assert res["lyrics"]["source"] == "embedded_tag"
+    assert fake_online.calls == []
+    sidecar = Path(res["output"]["sidecar_paths"]["lyrics_main"])
+    assert sidecar.is_file()
+    # Metadata and a later chorus (different timestamp) are kept; only the
+    # credit line and the promotional link line are removed.
+    assert sidecar.read_text(encoding="utf-8") == (
+        "[ti:本地内嵌歌词]\n"
+        "[00:01.00]风从海上来\n"
+        "[00:04.00]风从海上来\n"
+    )
+    assert not src.exists()
+    assert res["source_removed"] is True and res["source_preserved"] is False
+
+
+def test_local_lyric_named_by_artist_and_title_is_used_and_cleaned(
+    tmp_source, tmp_path, ffmpeg_exe, fake_online
+):
+    payload = make_audio(ffmpeg_exe, "flac", tmp_path / "_build" / "named-sidecar.flac").read_bytes()
+    meta = sample_metadata(song_id=6105, title="星海", artists=[["歌手甲"]], fmt="flac")
+    src = _write_ncm(tmp_source, "随意下载名_001.ncm", payload, metadata=meta)
+    local_lrc = tmp_source / "歌手甲 - 星海.lrc"
+    local_lrc.write_text(
+        "[00:01.00]本地已有歌词\n[00:02.00]作词：张三\n[00:03.00]www.example.com\n",
+        encoding="utf-8",
+    )
+    engine = _engine(tmp_path, fake_online, fetch_lyrics_online=True)
+    job, _ = engine.new_job([str(src)])
+    job = engine.run_job(job)
+    res = job["items"][0]["result"]
+
+    assert job["items"][0]["status"] == "completed", res.get("error")
+    assert res["lyrics"]["source"] == "sidecar_lrc"
+    assert fake_online.calls == []
+    out_lrc = Path(res["output"]["sidecar_paths"]["lyrics_main"])
+    assert out_lrc.is_file()
+    assert out_lrc.read_text(encoding="utf-8") == "[00:01.00]本地已有歌词\n"
+    # The matched local sidecar (not just the NCM) was consumed and removed.
+    assert not local_lrc.exists() and not src.exists()
+    assert res["source_removed"] is True
+    assert {Path(p).name for p in res["source_removed_paths"]} == {
+        "随意下载名_001.ncm",
+        "歌手甲 - 星海.lrc",
+    }
+
+
+def test_archive_overwrite_keeps_cleaned_lrc_that_replaced_the_source_sidecar(
+    tmp_source, tmp_path, ffmpeg_exe, fake_online
+):
+    payload = make_audio(ffmpeg_exe, "flac", tmp_path / "_build" / "archive.flac").read_bytes()
+    meta = sample_metadata(song_id=6102, title="归档碰撞", artists=[["歌手甲"]], fmt="flac")
+    src = _write_ncm(tmp_source, "归档碰撞.ncm", payload, metadata=meta)
+    original_lrc = tmp_source / "归档碰撞.lrc"
+    original_lrc.write_bytes(
+        "\ufeff[00:02.00]作词 : 张三\r\n[00:05.00]保留的歌词\r\n".encode("utf-8")
+    )
+    engine = _engine(
+        tmp_path,
+        fake_online,
+        output_mode="archive",
+        output_dir=str(tmp_source),
+        conflict_policy="overwrite",
+    )
+    job, _ = engine.new_job([str(src)])
+    job = engine.run_job(job)
+    item = job["items"][0]
+    res = item["result"]
+
+    assert item["status"] == "completed", res.get("error")
+    out_audio = tmp_source / "归档碰撞.flac"
+    out_lrc = tmp_source / "归档碰撞.lrc"
+    assert res["delivered"]["path"] == str(out_audio)
+    assert out_audio.is_file()
+    assert out_lrc.is_file()
+    assert out_lrc.read_text(encoding="utf-8") == "[00:05.00]保留的歌词\n"
+    assert res["output"]["conflict_action"] == "overwrite"
+    # Only the NCM source is removed; the overwritten LRC path now belongs to
+    # the converted output and must survive cleanup.
+    assert not src.exists()
+    assert res["source_removed"] is True
+    assert res["source_preserved"] is False
+    assert res["source_removed_paths"] == [str(src)]
+
+
+def test_instrumental_sidecar_is_used_or_removed_not_left_as_a_raw_source(
+    tmp_source, tmp_path, ffmpeg_exe, fake_online
+):
+    payload = make_audio(ffmpeg_exe, "flac", tmp_path / "_build" / "instrumental.flac").read_bytes()
+    meta = sample_metadata(song_id=6103, title="纯音乐测试", artists=[["歌手甲"]], fmt="flac")
+    src = _write_ncm(tmp_source, "纯音乐测试.ncm", payload, metadata=meta)
+    original_lrc = tmp_source / "纯音乐测试.lrc"
+    original_lrc.write_text("[00:00.00]纯音乐，请欣赏\n", encoding="utf-8")
+    engine = _engine(tmp_path, fake_online)
+    job, _ = engine.new_job([str(src)])
+    job = engine.run_job(job)
+    res = job["items"][0]["result"]
+
+    assert job["items"][0]["status"] == "completed", res.get("error")
+    assert res["lyrics"]["source"] == "sidecar_lrc"
+    out_lrc = Path(res["delivered"]["path"]).with_suffix(".lrc")
+    assert out_lrc.is_file()
+    assert out_lrc.read_text(encoding="utf-8") == "[00:00.00]纯音乐，请欣赏\n"
+    assert not original_lrc.exists() and not src.exists()
+    assert res["source_removed"] is True and res["source_preserved"] is False
+    assert {Path(p).name for p in res["source_removed_paths"]} == {"纯音乐测试.ncm", "纯音乐测试.lrc"}
+    assert res["output"]["language"] == "其他"
+    assert Path(res["delivered"]["path"]).parent == tmp_path / "output" / "其他" / "歌手甲"
+
+
+def test_cleanup_failure_is_reported_as_source_preserved(
+    tmp_source, tmp_path, ffmpeg_exe, fake_online, monkeypatch
+):
+    import stat
+
+    payload = make_audio(ffmpeg_exe, "flac", tmp_path / "_build" / "cleanup-fail.flac").read_bytes()
+    meta = sample_metadata(song_id=6104, title="清理失败测试", artists=[["歌手甲"]], fmt="flac")
+    src = _write_ncm(tmp_source, "清理失败测试.ncm", payload, metadata=meta)
+    engine = _engine(tmp_path, fake_online)
+    src.chmod(stat.S_IREAD)
+    try:
+        job, _ = engine.new_job([str(src)])
+        job = engine.run_job(job)
+        item = job["items"][0]
+        res = item["result"]
+        assert item["status"] == "needs_attention", res.get("error")
+        assert res["reason"] == "source_cleanup_failed"
+        assert res["source_removed"] is False
+        assert res["source_preserved"] is True
+        assert src.exists()
+        assert "删除失败" in res["source_cleanup_error"]
+        assert Path(res["delivered"]["path"]).is_file()
+    finally:
+        src.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+
+def test_library_folders_are_language_artist_title_without_album(
+    tmp_source, tmp_path, ffmpeg_exe, fake_online
+):
+    payload = make_audio(ffmpeg_exe, "flac", tmp_path / "_build" / "languages.flac").read_bytes()
+    cases = [
+        ("zh", "中文歌", ["周杰伦", "方文山"], "夜空中最亮的星", "中文", "周杰伦、方文山"),
+        ("en", "Hello World", ["Adele"], "Hello from the other side", "英语", "Adele"),
+        ("ja", "夜空", ["歌手甲"], "君の名前を呼ぶ声が聞こえる", "日语", "歌手甲"),
+        ("ko", "봄날", ["방탄소년단"], "보고 싶다", "韩语", "방탄소년단"),
+        ("other", "123", ["456"], "♪ ♪", "其他", "456"),
+    ]
+    sources: list[str] = []
+    for index, (tag, title, artists, lyric, _language, _artist_dir) in enumerate(cases):
+        meta = sample_metadata(
+            song_id=6200 + index,
+            title=title,
+            artists=[[artist] for artist in artists],
+            album="不应出现在分类路径里的专辑名",
+            fmt="flac",
+        )
+        src = _write_ncm(tmp_source, f"{tag}.ncm", payload, metadata=meta)
+        src.with_suffix(".lrc").write_text(lyric + "\n", encoding="utf-8")
+        sources.append(str(src))
+
+    engine = _engine(tmp_path, fake_online)
+    job, _ = engine.new_job(sources)
+    job = engine.run_job(job)
+    assert job["status"] == "completed"
+    items_by_tag = {Path(item["source_path"]).stem: item for item in job["items"]}
+    for tag, title, _artists, _lyric, language, artist_dir in cases:
+        item = items_by_tag[tag]
+        assert item["status"] == "completed", item["result"].get("error")
+        rel = Path(item["result"]["delivered"]["path"]).relative_to(tmp_path / "output")
+        assert rel.parts == (language, artist_dir, f"{title}.flac")
+        assert "不应出现在分类路径里的专辑名" not in str(rel)

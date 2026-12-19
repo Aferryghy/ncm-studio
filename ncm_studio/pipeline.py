@@ -1,9 +1,11 @@
-"""Conversion pipeline: NCM -> verified audio + sidecars, with recovery.
+"""Conversion pipeline: NCM -> verified audio + lyrics, with recovery.
 
 Design invariants
 ----------------
 * The source ``.ncm`` is opened read-only and its SHA-256 is rechecked before
-  publication.  It is never moved, renamed or replaced.
+  publication.  With the default ``remove_source=True`` it is deleted only
+  after every delivered file has been published and re-read successfully;
+  ``remove_source=False`` keeps the historical keep-source behaviour.
 * Native FLAC is only ever copied/tagged.  MP3 stays MP3 by default; the
   explicit ``transcode-flac`` policy decodes with FFmpeg and always reports the
   result as lossy-sourced, never as lossless.
@@ -11,8 +13,9 @@ Design invariants
   the baseline: FLAC audio region + STREAMINFO + decoded PCM, or MP3 MPEG
   region + decoded PCM.  The staged file is then copied to a same-directory
   temporary and atomically replaced.
-* Sidecars are published before the audio file (audio is the commit marker).
-  A durable publish intent lets the next run finish a crash-interrupted item.
+* Cleaned lyric files are published before the audio file (audio is the commit
+  marker).  No raw/original backup assets are written.  A durable publish
+  intent lets the next run finish a crash-interrupted item and source cleanup.
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ from .errors import (
     PublishError,
     TaggingError,
 )
+from .language import detect_language
 from .lyrics import LyricResolution, find_sidecar, resolve_lyrics
 from .ncm_crypto import NCMHeader, detect_audio_format, extract_payload, read_header
 from .online import OnlineClient, redact
@@ -217,6 +221,8 @@ def _result_skeleton(item_id: str, source: Path) -> dict[str, Any]:
         "lyrics": {"state": "not_processed", "source": "none", "attempts": []},
         "output": {"audio_path": None, "sidecar_paths": {}, "backup_paths": {}, "published": False},
         "source_preserved": None,
+        "source_removed": None,
+        "source_removed_paths": [],
         "warnings": [],
         "error": None,
         "environment": {"app_version": __version__, "pipeline": "ncm-studio-mvp"},
@@ -231,7 +237,7 @@ def _sidecar_plan(
     cover_original: dict[str, Any] | None = None,
     cover_final: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return desired sidecars and hidden original backups (audio excluded)."""
+    """Return only cleaned lyric sidecars; raw originals are never written."""
     stem = audio_path.stem
     folder = audio_path.parent
     out: list[dict[str, Any]] = []
@@ -243,66 +249,12 @@ def _sidecar_plan(
             return
         out.append({"role": role, "path": path, "data": data, "sha256": sha256_bytes(data), "size": len(data), "kind": "sidecar"})
 
-    backup_dir = folder / ".ncm_studio" / "lyric_originals"
-    if resolution is not None and resolution.raw_backup_bytes:
-        if resolution.cleaned and resolution.cleaned.cleaned_text:
-            add(
-                "lyrics_main",
-                folder / f"{stem}.lrc",
-                None,
-                resolution.cleaned.cleaned_text,
-            )
-        add("backup_original_lyrics", backup_dir / f"{stem}.original.lrc", resolution.raw_backup_bytes)
-    else:
-        if resolution is not None and resolution.cleaned and resolution.cleaned.cleaned_text:
-            add("lyrics_main", folder / f"{stem}.lrc", None, resolution.cleaned.cleaned_text)
+    if resolution is not None and resolution.cleaned and resolution.cleaned.cleaned_text:
+        add("lyrics_main", folder / f"{stem}.lrc", None, resolution.cleaned.cleaned_text)
     if resolution is not None and resolution.translation and resolution.translation.cleaned_text:
         add("lyrics_translation", folder / f"{stem}.translation.lrc", None, resolution.translation.cleaned_text)
-        if resolution.translation_raw_backup_bytes:
-            add(
-                "backup_original_translation",
-                backup_dir / f"{stem}.translation.original.lrc",
-                resolution.translation_raw_backup_bytes,
-            )
     if resolution is not None and resolution.romanization and resolution.romanization.cleaned_text:
         add("lyrics_romanization", folder / f"{stem}.romanization.lrc", None, resolution.romanization.cleaned_text)
-        if resolution.romanization_raw_backup_bytes:
-            add(
-                "backup_original_romanization",
-                backup_dir / f"{stem}.romanization.original.lrc",
-                resolution.romanization_raw_backup_bytes,
-            )
-    # Keep the selected original cover bytes even when a device-compatible
-    # normalized copy is embedded. When normalization changed the image, keep
-    # both the untouched source asset and the exact bytes embedded in audio.
-    cover_backup_dir = folder / ".ncm_studio" / "cover_originals"
-
-    def image_ext(fmt: str | None, mime: str | None) -> str:
-        fmt_l = (fmt or "").lower()
-        if fmt_l in ("jpeg", "jpg") or (mime or "").lower() in ("image/jpeg", "image/jpg"):
-            return "jpg"
-        if fmt_l == "png":
-            return "png"
-        if fmt_l == "webp":
-            return "webp"
-        if fmt_l == "bmp":
-            return "bmp"
-        if fmt_l == "gif":
-            return "gif"
-        return "img"
-
-    if cover_original is not None and cover_original.get("bytes"):
-        add(
-            "backup_cover_original",
-            cover_backup_dir / f"{stem}.original.{image_ext(cover_original.get('format'), cover_original.get('mime'))}",
-            cover_original["bytes"],
-        )
-    if cover_final is not None and cover_final.get("normalized") and cover_final.get("final_bytes"):
-        add(
-            "backup_cover_embedded",
-            cover_backup_dir / f"{stem}.embedded.{image_ext(cover_final.get('format'), cover_final.get('mime'))}",
-            cover_final["final_bytes"],
-        )
     for spec in out:
         spec["path"] = str(spec["path"])
     return out
@@ -329,6 +281,85 @@ def _choose_collision(
         if policy == "overwrite":
             return {"stem": stem, "audio": audio, "sidecars": sidecars, "existing": existing, "action": "overwrite"}
     raise PublishError("同名冲突过多，无法生成安全的新文件名", code="TOO_MANY_CONFLICTS")
+
+
+def _source_cleanup_plan(
+    source: Path,
+    source_sha256: str,
+    *,
+    lyrics_path: Path | None = None,
+) -> list[dict[str, str]]:
+    """Files that belong to this source and may be removed after a verified publish."""
+    entries: list[dict[str, str]] = [
+        {"role": "source_ncm", "path": str(source), "sha256": source_sha256},
+    ]
+    if lyrics_path is not None:
+        # Pass the exact local lyric that was resolved and is going to be
+        # replaced by its cleaned output. Re-searching here could select a
+        # different file if the source folder changed while processing.
+        try:
+            entries.append({"role": "source_lyrics", "path": str(lyrics_path), "sha256": sha256_file(lyrics_path)})
+        except OSError:
+            pass
+    return entries
+
+
+def _cleanup_allowed_by_intent(intent: dict[str, Any], cleanup: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Return source files that may be removed after verifying the publish intent.
+
+    A source lyric is only eligible when its cleaned counterpart is part of the
+    verified output.  Also, when the user explicitly chose ``overwrite`` and the
+    cleaned output now occupies the original lyric's exact path, that path is a
+    converted output and must never be deleted as if it were still the source.
+    """
+    roles = {entry.get("role") for entry in intent.get("files", [])}
+    output_paths: set[str] = set()
+    for output in intent.get("files", []):
+        path_text = output.get("path")
+        if isinstance(path_text, str) and path_text:
+            output_paths.add(os.path.normcase(os.path.abspath(path_text)))
+
+    allowed: list[dict[str, str]] = []
+    for entry in cleanup:
+        role = entry.get("role")
+        if role == "source_lyrics":
+            if "lyrics_main" not in roles:
+                continue
+            path_text = entry.get("path")
+            if isinstance(path_text, str) and os.path.normcase(os.path.abspath(path_text)) in output_paths:
+                continue
+        allowed.append(entry)
+    return allowed
+
+
+def _remove_source_files(entries: list[dict[str, str]]) -> tuple[list[str], list[str]]:
+    """Delete only unchanged, intent-recorded source files; return removed paths and problems."""
+    removed: list[str] = []
+    problems: list[str] = []
+    for entry in entries:
+        role = entry.get("role")
+        path_text = entry.get("path")
+        expected = entry.get("sha256")
+        if role not in ("source_ncm", "source_lyrics") or not path_text or not expected:
+            problems.append("源文件清理清单无效，已保留未识别的路径")
+            continue
+        path = Path(path_text)
+        try:
+            if not path.exists():
+                # Already removed before a crash; the durable intent still proves completion.
+                removed.append(str(path))
+                continue
+            if not path.is_file():
+                problems.append(f"{path.name} 已不是普通文件，未删除")
+                continue
+            if sha256_file(path) != expected:
+                problems.append(f"{path.name} 在处理期间发生变化，未删除")
+                continue
+            path.unlink()
+            removed.append(str(path))
+        except OSError as exc:
+            problems.append(f"{path.name} 删除失败：{clean_message(exc)}")
+    return removed, problems
 
 
 def process_single(
@@ -373,6 +404,7 @@ def process_single(
     work_dir = Path(work_dir)
     current_stage = "read"
     publish_lock_acquired = False
+    source_cleanup: list[dict[str, str]] = []
     try:
         check_cancel()
         # ------------------------------------------------------------ read
@@ -380,6 +412,9 @@ def process_single(
         source_sha_before = sha256_file(source, cancel_event=cancel_event)
         result["source_sha256_before"] = source_sha_before
         result["source_size"] = source.stat().st_size
+        if settings.remove_source:
+            source_cleanup = _source_cleanup_plan(source, source_sha_before)
+            result["source_cleanup_plan"] = list(source_cleanup)
         header: NCMHeader = read_header(source)
         ncm_meta = parse_ncm_metadata(header.metadata)
         result["container"] = header.public_dict()
@@ -430,6 +465,15 @@ def process_single(
         result["audio"]["baseline_pcm_sha256"] = initial["pcm"]["pcm_s32le"]
         # Existing tags are read before any policy decision.
         source_existing = read_audio_tags(payload, fmt)
+        ncm_lyrics = ncm_meta.get("lyrics_tags")
+        if isinstance(ncm_lyrics, dict) and ncm_lyrics:
+            # Some NCM files keep their lyric inside the encrypted metadata
+            # JSON instead of inner audio tags. Reuse the trusted local source
+            # without letting it override an existing embedded lyric.
+            tag_map = source_existing.setdefault("lyrics_tags", {})
+            for lyric_key, lyric_text in ncm_lyrics.items():
+                if lyric_key not in tag_map:
+                    tag_map[lyric_key] = lyric_text
 
         policy = settings.mp3_policy if fmt == "mp3" else "preserve"
         if fmt == "mp3" and settings.mp3_policy == "skip":
@@ -497,7 +541,8 @@ def process_single(
             }
         )
 
-        # Resolve target directory early so a repeated run can skip before online I/O.
+        # Resolve the output root now; the language folder is chosen after the
+        # main lyrics/tags have been inspected.
         source_root = source.parent
         if settings.output_dir:
             out_root = Path(settings.output_dir).expanduser()
@@ -506,30 +551,6 @@ def process_single(
         else:
             out_root = source_root / "NCM整理输出" if settings.output_mode == "organize" else source_root
         ext = "flac" if out_fmt == "flac" else "mp3"
-        if settings.output_mode == "organize":
-            artist_dir = _sanitize_component(
-                "、".join(merged.get("artists") or []) or "未知艺人",
-                "未知艺人",
-                max_len=56,
-            )
-            album_dir = _sanitize_component(merged.get("album") or "未知专辑", "未知专辑", max_len=56)
-            folder = out_root / artist_dir / album_dir
-            base_stem = _sanitize_component(merged.get("title") or source.stem, source.stem or "track", max_len=72)
-        else:
-            folder = out_root
-            base_stem = _sanitize_component(source.stem, "track", max_len=80)
-        if settings.conflict_policy == "skip":
-            early_audio = folder / f"{base_stem}.{ext}"
-            if early_audio.exists():
-                result["output"]["audio_path"] = str(early_audio)
-                result["output"]["target_existing"] = True
-                result["delivered"] = {
-                    "path": str(early_audio),
-                    "existed_before": True,
-                    "format": out_fmt,
-                    "published": False,
-                }
-                raise _SkipItem("skipped", "target_exists", "目标文件已存在；按“跳过”策略未改动任何输出", stage="enrich")
 
         # ------------------------------------------------------------ cover
         check_cancel()
@@ -633,14 +654,78 @@ def process_single(
             online=online,
             cancel_event=cancel_event,
         )
+        local_sidecar = find_sidecar(source, meta_for_lyrics)
         lyr_public = resolution.public_dict()
         lyr_public["sidecar_path"] = None
         lyr_public["translation_paths"] = {}
         lyr_public["backup_paths"] = {}
         lyr_public["embedded_in_flac"] = False
-        lyr_public["local_sidecar_found"] = str(find_sidecar(source)) if find_sidecar(source) else None
+        lyr_public["local_sidecar_found"] = str(local_sidecar) if local_sidecar else None
         result["lyrics"] = lyr_public
         emit_stage("enrich", "done", 0.60, "元数据、封面与歌词整理完成")
+
+        # Organize library layout: language / artist / "title.ext".
+        # Album never participates in the target path and the artist is not
+        # repeated in the filename.
+        main_lyrics = resolution.cleaned.cleaned_text if resolution.cleaned is not None else ""
+        cleanup_local_lyrics = (
+            local_sidecar is not None
+            and bool(main_lyrics)
+            and resolution.state in ("local", "instrumental")
+            and resolution.source == "sidecar_lrc"
+        )
+        if settings.remove_source:
+            # A local LRC is only a cleanup target when it was actually read as
+            # the selected lyric source AND its cleaned main lyric will be
+            # published and verified with the audio.
+            source_cleanup = _source_cleanup_plan(
+                source,
+                source_sha_before,
+                lyrics_path=local_sidecar if cleanup_local_lyrics else None,
+            )
+            result["source_cleanup_plan"] = list(source_cleanup)
+            if local_sidecar is not None and not cleanup_local_lyrics:
+                result["warnings"].append(f"未采用本地歌词生成清洗结果，已保留原歌词文件：{local_sidecar.name}")
+        fallback_tags = " ".join(
+            part
+            for part in (
+                str(merged.get("title") or source.stem),
+                " ".join(merged.get("artists") or []),
+            )
+            if part
+        )
+        # An explicit instrumental notice has no sung language; do not mistake
+        # the notice text (often Chinese) for the track's vocal language.
+        if resolution.cleaned is not None and resolution.cleaned.is_instrumental:
+            language_label = "其他"
+        else:
+            language_label = detect_language(main_lyrics, fallback_text=fallback_tags)
+        result["output"]["language"] = language_label
+        if settings.output_mode == "organize":
+            artists_label = "、".join(merged.get("artists") or []) or "未知艺人"
+            artist_dir = _sanitize_component(artists_label, "未知艺人", max_len=56)
+            title_label = merged.get("title") or source.stem or "track"
+            folder = out_root / language_label / artist_dir
+            base_stem = _sanitize_component(
+                title_label,
+                source.stem or "track",
+                max_len=128,
+            )
+        else:
+            folder = out_root
+            base_stem = _sanitize_component(source.stem, "track", max_len=80)
+        if settings.conflict_policy == "skip":
+            early_audio = folder / f"{base_stem}.{ext}"
+            if early_audio.exists():
+                result["output"]["audio_path"] = str(early_audio)
+                result["output"]["target_existing"] = True
+                result["delivered"] = {
+                    "path": str(early_audio),
+                    "existed_before": True,
+                    "format": out_fmt,
+                    "published": False,
+                }
+                raise _SkipItem("skipped", "target_exists", "目标文件已存在；按“跳过”策略未改动任何输出", stage="enrich")
 
         # ------------------------------------------------- stage + verify
         check_cancel()
@@ -738,7 +823,8 @@ def process_single(
         source_sha_after = sha256_file(source, cancel_event=cancel_event)
         if source_sha_after != source_sha_before:
             raise PublishError("源 NCM 在校验期间发生变化，已中止发布", code="SOURCE_CHANGED")
-        result["source_preserved"] = True
+        result["source_preserved"] = None if settings.remove_source else True
+        result["source_removed"] = False if settings.remove_source else None
         result["source_sha256_after"] = source_sha_after
 
         # Public result fields for this target.
@@ -746,12 +832,12 @@ def process_single(
             {
                 "audio_path": str(audio_target),
                 "sidecar_paths": {s["role"]: s["path"] for s in sidecar_specs if s["role"].startswith("lyrics_")},
-                "backup_paths": {s["role"]: s["path"] for s in sidecar_specs if s["role"].startswith("backup_") and not s["role"].startswith("backup_cover_")},
-                "cover_backup_paths": {s["role"]: s["path"] for s in sidecar_specs if s["role"].startswith("backup_cover_")},
+                "backup_paths": {},
+                "cover_backup_paths": {},
                 "conflict_action": choice["action"],
                 "replaced_existing": choice["existing"] if choice["action"] == "overwrite" else [],
                 "published": True,
-                "public_order": "sidecars/backups first; audio last as commit marker",
+                "public_order": "cleaned lyrics first; audio last as commit marker",
             }
         )
         result["delivered"] = {
@@ -783,7 +869,7 @@ def process_single(
         result["message"] = (
             "音频与标签已完成并通过校验；歌词需要人工确认或接口失败，未自动采用低置信结果"
             if resolution.needs_attention
-            else "转换、整理与严格校验完成"
+            else ("转换、整理与严格校验完成，源文件已清理" if settings.remove_source else "转换、整理与严格校验完成（按设置保留源文件）")
         )
 
         # Persist intent before the first final-directory write.  Sidecars and
@@ -792,12 +878,16 @@ def process_single(
         for spec in sidecar_specs:
             publish_plan.append({"role": spec["role"], "path": spec["path"], "sha256": spec["sha256"], "size": spec["size"], "data": spec["data"], "kind": spec["kind"]})
         publish_plan.append({"role": "audio", "path": str(audio_target), "sha256": staged_sha, "size": staged_size, "src": str(staged), "kind": "audio"})
-        intent = {"files": [{k: v for k, v in s.items() if k in ("role", "path", "sha256", "size", "kind")} for s in publish_plan], "source": str(source)}
+        intent = {
+            "files": [{k: v for k, v in s.items() if k in ("role", "path", "sha256", "size", "kind")} for s in publish_plan],
+            "source": str(source),
+            "source_cleanup": list(source_cleanup),
+        }
         if before_publish is not None:
             draft = _copy_result(result)
             draft["finished_at"] = now_iso()
             before_publish(draft, intent, publish_plan)
-        emit_stage("publish", "running", 0.90, f"原子写入 {audio_target.name} 及 {len(sidecar_specs)} 个侧车/备份")
+        emit_stage("publish", "running", 0.90, f"原子写入 {audio_target.name} 及 {len(sidecar_specs)} 个歌词文件")
         _publish_plan(publish_plan, cancel_event=None)
         # Verify final bytes and source preservation after publication.
         final_sha = sha256_file(audio_target)
@@ -806,18 +896,30 @@ def process_single(
         source_sha_final = sha256_file(source)
         if source_sha_final != source_sha_before:
             raise PublishError("发布后发现源 NCM 变化", code="SOURCE_CHANGED")
+        cleanup_problems: list[str] = []
+        if settings.remove_source:
+            cleanup_entries = _cleanup_allowed_by_intent(intent, source_cleanup)
+            removed_paths, cleanup_problems = _remove_source_files(cleanup_entries)
+            result["source_removed_paths"] = removed_paths
+            result["source_removed"] = bool(cleanup_entries) and not cleanup_problems
+            result["source_preserved"] = bool(cleanup_problems)
+            result["output"]["source_removed"] = result["source_removed"]
+            if cleanup_problems:
+                result["source_cleanup_error"] = "；".join(cleanup_problems)
+                result["warnings"].extend(cleanup_problems)
+                planned_status = "needs_attention"
+                result["reason"] = "source_cleanup_failed"
+                result["message"] = "转换文件已校验，但源文件未能完全清理：" + "；".join(cleanup_problems)
+            elif removed_paths:
+                result["message"] = "转换、整理与严格校验完成，源文件已清理" if not resolution.needs_attention else "音频已交付并校验；歌词需要确认；源文件已清理"
         result["output"]["final_audio_sha256"] = final_sha
         result["output"]["intent_files"] = [{k: s[k] for k in ("role", "path", "sha256", "size")} for s in publish_plan]
         result["finished_at"] = now_iso()
         result["status"] = planned_status
-        result["reason"] = f"lyrics_{resolution.state}" if resolution.needs_attention else None
-        result["message"] = (
-            "音频与标签已完成并通过校验；歌词需要人工确认或接口失败，未自动采用低置信结果"
-            if resolution.needs_attention
-            else "转换、整理与严格校验完成"
-        )
+        if result.get("reason") is None:
+            result["reason"] = f"lyrics_{resolution.state}" if resolution.needs_attention else None
         result["duration_s"] = round(time.monotonic() - started, 3)
-        emit_stage("publish", "done", 1.0, "发布完成，最终文件哈希与源文件保留已复核")
+        emit_stage("publish", "done", 1.0, "发布完成，最终文件哈希已复核；源文件已清理" if settings.remove_source and result["source_removed"] else "发布完成，最终文件哈希已复核")
         return result
     except CancelledTask:
         raise
@@ -1053,6 +1155,23 @@ class Engine:
         if not isinstance(draft, dict):
             return False
         if _verify_intent_outputs(intent):
+            cleanup = intent.get("source_cleanup")
+            if isinstance(cleanup, list) and cleanup:
+                cleanup = _cleanup_allowed_by_intent(intent, cleanup)
+                removed_paths, cleanup_problems = _remove_source_files(cleanup)
+                draft["source_removed_paths"] = removed_paths
+                draft["source_removed"] = bool(cleanup) and not cleanup_problems
+                draft["source_preserved"] = bool(cleanup_problems)
+                draft.setdefault("output", {})["source_removed"] = draft["source_removed"]
+                if cleanup_problems:
+                    draft["source_cleanup_error"] = "；".join(cleanup_problems)
+                    draft.setdefault("warnings", []).extend(cleanup_problems)
+                    draft["status"] = "needs_attention"
+                    draft["reason"] = "source_cleanup_failed"
+                    draft["message"] = "转换文件已校验，但源文件未能完全清理：" + "；".join(cleanup_problems)
+                elif removed_paths:
+                    draft["output"]["source_removed"] = True
+                    draft["message"] = "崩溃恢复完成：已采用校验通过的输出，并清理源文件"
             child = "needs_attention" if draft.get("status") == "needs_attention" else "completed"
             item["status"] = child
             item["stage_key"] = "publish"
